@@ -11,7 +11,7 @@ import {
     resolveApiCall, normaliseOutput, parseJsonLenient,
     getWorldStateFactual, getLatestChronicleEntry,
     stripNonNarrative, getStableHistoryEnd,
-    isCancellation, notify, record,
+    isCancellation, notify, record, estimateTokens,
 } from '../core/index.js';
 
 import {
@@ -40,6 +40,8 @@ import { validateHistoryRecords } from '../schema/secondary.js';
 // Part 7 diagnostics wiring: direct import (not the barrel) so the REAL
 // schema-event surface is used even under the test barrel→stub alias.
 import { recordSchemaEvent, schemaEventForSeverity } from '../core/schema_status.js';
+import { recordApiCall } from '../core/diagnostics.js';
+import { measureKnowledgeInput, assertKnowledgeInputBudget, addKnowledgeOverflowHint } from './input_budget.js';
 
 // ─── World-info import (side-effect) ────────────────────────────────────────
 
@@ -374,13 +376,38 @@ export function getRecentMessages(count = 50) {
 // ─── API fetch (delegates to shared core) ────────────────────────────────────
 
 export async function ktFetchFromApi(systemPrompt, userContent, { retries = 1, trigger = null, signal = null } = {}) {
-    const resolved = resolveApiCall({ moduleSettings: getSettings() });
+    const settings = getSettings();
+    const requestDiagnostics = await measureKnowledgeInput(systemPrompt, userContent, settings, estimateTokens);
+    // Token counting may yield. Honor a Cancel clicked during that await
+    // before handing an already-aborted signal to a transport.
+    if (signal?.aborted) {
+        const error = new Error('The Knowledge request was cancelled.');
+        error.name = 'AbortError';
+        throw error;
+    }
+    try {
+        assertKnowledgeInputBudget(requestDiagnostics);
+    } catch (error) {
+        // No transport is resolved or queued for a local refusal. Keep it in
+        // the same diagnostics ring as sent calls, without prompt contents.
+        recordApiCall({ module: 'knowledge', mode: 'local', ok: false,
+            errorClass: '_isInputBudgetError', requestDiagnostics,
+            ...(trigger ? { trigger } : {}), retries: 0, status: null,
+            durationMs: 0, usage: null });
+        throw error;
+    }
+    const resolved = resolveApiCall({ moduleSettings: settings });
     // `trigger` rides down to the coordinator (TODO §1) so auto scans classify
     // as background work and the api-call telemetry names the cause. `signal`
     // (Phase 4: the cleanup review's Cancel button) is composed with the
     // coordinator's own job signal inside core/api.js — the transport just
     // consumes the single signal it receives.
-    return resolved.fetchFn({ systemPrompt, userContent, settings: resolved.settings, retries, trigger, signal });
+    try {
+        return await resolved.fetchFn({ systemPrompt, userContent, settings: resolved.settings, retries, trigger, signal, requestDiagnostics });
+    } catch (error) {
+        if (!isCancellation(error)) addKnowledgeOverflowHint(error, requestDiagnostics.contextLimit);
+        throw error;
+    }
 }
 
 // ─── Lorebook CRUD ───────────────────────────────────────────────────────────

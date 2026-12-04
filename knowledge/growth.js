@@ -1551,7 +1551,7 @@ export async function runCatchUpCapture(name, onProgress) {
     // watermark stops advancing (= no more pending history to process) or the
     // safety cap is hit.
     //
-    // On a token-limit (length) error, the batch size is halved and retried
+    // On an output-length error or local input-budget refusal, halve and retry
     // (adaptive halving). Reasoning models are non-deterministic — a batch of
     // 80 messages that spiraled past the token budget will often succeed as two
     // batches of 40. This lets catch-up push through rich content that would
@@ -1572,12 +1572,12 @@ export async function runCatchUpCapture(name, onProgress) {
                 result = await runIlsBackfillCapture(name, { maxMessages: batchSize, _retries: 0 });
             } catch (err) {
                 if (isCancellation(err) || !scopeStillCurrent(scopeBefore).ok) throw err;
-                // Length error → halve the batch and retry the SAME messages.
+                // Output length/input budget → retry the SAME messages smaller.
                 // The watermark hasn't advanced (the error happens before
                 // setBackfillWatermark), so a smaller batch re-attempts the
                 // oldest pending messages.
                 successes = 0; // reset AIMD success streak
-                if (err._isLengthError && batchSize > ADAPTIVE_MIN_BATCH) {
+                if ((err._isLengthError || err._isInputBudgetError) && batchSize > ADAPTIVE_MIN_BATCH) {
                     const halved = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(batchSize / 2));
                     console.warn(
                         `[MWT:Knowledge] Catch-up backfill batch ${i + 1} hit token limit at ${batchSize} msgs. ` +
@@ -1587,7 +1587,7 @@ export async function runCatchUpCapture(name, onProgress) {
                     i--; // don't consume a loop iteration for the retry
                     continue;
                 }
-                // Non-length error, or already at minimum batch size — record
+                // Other error, or already at minimum batch size — record
                 // and stop the phase. Partial progress (prior batches + their
                 // watermark advances) is retained.
                 console.warn(`[MWT:Knowledge] Catch-up backfill batch ${i + 1} failed:`, err.message);
@@ -1633,7 +1633,7 @@ export async function runCatchUpCapture(name, onProgress) {
     // and further batches would be noise. The remaining stragglers are picked
     // up by the next regular capture or the auto-capture cadence.
     //
-    // Same adaptive-halving + AIMD strategy as Phase 1 on length errors.
+    // Same adaptive-halving + AIMD strategy for output length/input budget.
     {
         let batchSize = DELTA_MAX_MESSAGES;
         let successes = 0;
@@ -1644,7 +1644,7 @@ export async function runCatchUpCapture(name, onProgress) {
             } catch (err) {
                 if (isCancellation(err) || !scopeStillCurrent(scopeBefore).ok) throw err;
                 successes = 0;
-                if (err._isLengthError && batchSize > ADAPTIVE_MIN_BATCH) {
+                if ((err._isLengthError || err._isInputBudgetError) && batchSize > ADAPTIVE_MIN_BATCH) {
                     const halved = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(batchSize / 2));
                     console.warn(
                         `[MWT:Knowledge] Catch-up live batch ${i + 1} hit token limit at ${batchSize} msgs. ` +

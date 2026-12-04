@@ -313,6 +313,20 @@ describe('watermark stamping', () => {
 // ── Pipeline guards (growth.js) ──────────────────────────────────────────────
 
 describe('runConsolidation guards', () => {
+    test('an input-budget refusal is a failed automatic pass and backs off without sending', async () => {
+        seed('Mara', 10);
+        saveSettings({ contextLimit: 100 });
+        const fetchFn = vi.fn();
+        setFakeApi(fetchFn);
+        await maybeRunAutoConsolidation();
+        expect(fetchFn).not.toHaveBeenCalled();
+        expect(readAutoConsolidationState(getEvidenceFile('Mara', false))).toMatchObject({ failures: 1, watermark: 0 });
+        expect(getEvidenceFile('Mara', false).raw).toHaveLength(10);
+        expect(state.consolidationInFlight.size).toBe(0);
+        await maybeRunAutoConsolidation();
+        expect(readAutoConsolidationState(getEvidenceFile('Mara', false)).failures).toBe(1);
+    });
+
     test('rejects a second pass for the same NPC while one is running or queued', async () => {
         seed('Mara', 5);
         state.consolidationInFlight.add('Mara');

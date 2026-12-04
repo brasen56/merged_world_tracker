@@ -1,7 +1,13 @@
 # Growth model inputs that fit the model: input budget and claim merging — scope
 
-**Status:** draft for co-author review, 2026-12-04. Nothing here is
-implemented.
+**Status:** Part A implemented, 2026-12-04; Parts B and C remain scoped only.
+Part A uses manual context configuration, a 10% margin, a live input-allowance
+display, and advisory backend-overflow hints (§10.1, §10.6, §10.7). Automated
+coverage is in `test/growth_input_budget.test.js`,
+`test/growth_input_budget_settings.test.js`, `test/growth_response_shape.test.js`,
+and `test/auto_consolidation.test.js`. Live-backend estimate/usage QA remains
+outstanding. Part A refuses oversized requests; it does not fit their inputs
+(Part B).
 **Date:** 2026-12-04
 **Source:** host testing with a local model that has a 32k context window:
 Generate Profile sent about 80k tokens. Reviewing that led to a second gap:

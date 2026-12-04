@@ -6,6 +6,7 @@ import { createSettingsManager, syncSharedConnectionSettings, renderApiSettingsF
 
 import { SETTINGS_KEY, state, getNpcsContentEl, ktSetStatus } from './state.js';
 import { focusSettingsTarget, hasSettingsDraft } from '../core/settings_targets.js';
+import { knowledgeInputAllowance } from './input_budget.js';
 
 const { getSettings, saveSettings, hasValidSettings } = createSettingsManager({
     settingsKey: SETTINGS_KEY,
@@ -21,6 +22,7 @@ const { getSettings, saveSettings, hasValidSettings } = createSettingsManager({
         apiKey: '',
         modelName: '',
         maxTokens: 8000,
+        contextLimit: 0,
         temperature: 0.1,
         topP: 1.0,
         frequencyPenalty: 0,
@@ -229,6 +231,28 @@ export function showKnowledgeSettings() {
 
     focusSettingsTarget(el.querySelector('.kt-settings-form h3'));
     wireApiSettingsFields(el, apiFieldOpts);
+    // Keep this Knowledge-only control beside Max Tokens in both connection
+    // modes without adding a context setting to other modules' shared fields.
+    const maxTokensEl = el.querySelector('#kt-cfg-max-tokens');
+    maxTokensEl?.insertAdjacentHTML('afterend', `
+        <label class="mwt-label" for="kt-cfg-context-limit">Knowledge model context size (tokens)</label>
+        <input id="kt-cfg-context-limit" class="mwt-input" type="number" min="0" step="1"
+            value="${knowledgeInputAllowance(s).contextLimit}" aria-describedby="kt-cfg-context-help kt-cfg-input-allowance">
+        <p id="kt-cfg-context-help" style="grid-column:1/3;font-size:11px;color:var(--mwt-text-dim)">Total input plus output capacity configured for the backend Knowledge calls use. Includes the response reserve (Max Tokens) and a 10% safety margin. 0 disables input budgeting. This is independent of the main chat's context size.</p>
+        <p id="kt-cfg-input-allowance" style="grid-column:1/3;font-size:11px;color:var(--mwt-text-dim)" aria-live="polite"></p>`);
+    const updateInputAllowance = () => {
+        const budget = knowledgeInputAllowance({
+            contextLimit: el.querySelector('#kt-cfg-context-limit')?.value,
+            maxTokens: maxTokensEl?.value,
+        });
+        const hint = el.querySelector('#kt-cfg-input-allowance');
+        if (hint) hint.textContent = budget.contextLimit
+            ? `Estimated input allowance: ${budget.inputAllowance.toLocaleString('en-US')} tokens (context minus response reserve minus 10% margin).${budget.outputReserve + budget.margin > budget.contextLimit ? ' The response reserve and margin alone exceed the context size.' : ''}`
+            : 'Input guard disabled; input estimates are still recorded in diagnostics.';
+    };
+    el.querySelector('#kt-cfg-context-limit')?.addEventListener('input', updateInputAllowance);
+    maxTokensEl?.addEventListener('input', updateInputAllowance);
+    updateInputAllowance();
     el.querySelector('#kt-save-settings')?.addEventListener('click', () => {
         const apiValues = readApiSettingsValues(el, apiFieldOpts);
         // Cooldown 0 ("no cooldown") is a legitimate value (the input allows
@@ -248,6 +272,7 @@ export function showKnowledgeSettings() {
         const newStateScope = ['global', 'character', 'chat'].includes(stateScopeChosen) ? stateScopeChosen : 'character';
         const saved = saveSettings({
             ...apiValues,
+            contextLimit: knowledgeInputAllowance({ contextLimit: el.querySelector('#kt-cfg-context-limit')?.value }).contextLimit,
             scope: ['global', 'character', 'chat'].includes(chosenScope) ? chosenScope : 'global',
             autoTriggerEnabled: el.querySelector('#kt-cfg-auto-trigger')?.checked ?? false,
             autoTriggerEveryN: Number(el.querySelector('#kt-cfg-auto-every')?.value) || 5,
