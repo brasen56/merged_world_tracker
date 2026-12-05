@@ -26,7 +26,7 @@
  * from day one so no migration is needed later.
  */
 
-import { getChatMeta, persistChatMeta, preserveQuarantinedRecords, getChat, sendDateToMs } from '../core/index.js';
+import { getChatMeta, persistChatMeta, preserveQuarantinedRecords, getChat, sendDateToMs, record } from '../core/index.js';
 import { GROWTH_EVIDENCE_KEY } from './state.js';
 import { knowledgeEvidenceSchema } from './schema.js';
 import { fingerprintValue } from '../core/quarantine.js';
@@ -959,13 +959,14 @@ export function getRawForConsolidation(name, { limit, unseenOnly = false } = {})
  *
  * @param {string} name — NPC name
  * @param {Array<{category:string, claim:string, sources:number[], confidence?:string}>} consolidated — from the API
- * @returns {{consolidatedCount:number, archivedCount:number, totalConsolidated:number}}
+ * @returns {{consolidatedCount:number, archivedCount:number, totalConsolidated:number, repeatsFolded:number}}
  *   `consolidatedCount` counts the claims ADDED by this pass;
- *   `totalConsolidated` is the size of the tier afterwards.
+ *   `totalConsolidated` is the size of the tier afterwards; `repeatsFolded`
+ *   counts the reply's repeated claims that were kept once.
  */
 export function applyConsolidation(name, consolidated, sourceIds) {
     const file = getEvidenceFile(name, false);
-    if (!file) return { consolidatedCount: 0, archivedCount: 0, totalConsolidated: 0 };
+    if (!file) return { consolidatedCount: 0, archivedCount: 0, totalConsolidated: 0, repeatsFolded: 0 };
     if (!file.raw) file.raw = [];
     if (!file.consolidated) file.consolidated = [];
     if (!file.archivedRaw) file.archivedRaw = [];
@@ -994,6 +995,21 @@ export function applyConsolidation(name, consolidated, sourceIds) {
     const nextConsolidatedId = obsIdSequence(file, 'consolidated');
     const newConsolidated = [];
     const consumedRawIds = new Set();
+    // A reply can list the same claim more than once. Small local models can
+    // repeat their whole list until they hit Max Tokens, and every copy cites
+    // the same raws — still in raw[] until this loop ends, so each copy passes
+    // the source checks below. Keep the first copy of each claim and fold any
+    // later copy's sources into it.
+    const firstByClaim = new Map();
+    let repeatsFolded = 0;
+    const seenSpan = (ids) => {
+        const timestamps = ids
+            .map(id => file.raw.find(o => o.id === id)?.ts)
+            .filter(t => typeof t === 'number');
+        return timestamps.length > 0
+            ? { firstSeen: Math.min(...timestamps), lastSeen: Math.max(...timestamps) }
+            : { firstSeen: null, lastSeen: null };
+    };
     for (const con of consolidated) {
         if (!con || !con.claim) continue;
         const resolvedSourceIds = (Array.isArray(con.sources) ? con.sources : [])
@@ -1008,24 +1024,45 @@ export function applyConsolidation(name, consolidated, sourceIds) {
         if (validSourceIds.length === 0) continue; // all sources deleted during the call — inadmissible
         validSourceIds.forEach(id => consumedRawIds.add(id));
 
+        const category = validCategory(con.category);
+        const claim = String(con.claim).trim();
+        const key = claimIdentityKey(category, claim);
+        const first = firstByClaim.get(key);
+        if (first) {
+            // The first copy keeps its id and confidence; a repeat only adds
+            // any sources the first copy did not already cite.
+            for (const id of validSourceIds) {
+                if (!first.sources.includes(id)) first.sources.push(id);
+            }
+            Object.assign(first, seenSpan(first.sources));
+            repeatsFolded++;
+            continue;
+        }
+
         // Compute firstSeen/lastSeen from the source observations.
         // KNOWLEDGE-08: use validSourceIds (filtered above) so timestamps
         // aren't computed from deleted observations.
-        const sourceObs = validSourceIds
-            .map(id => file.raw.find(o => o.id === id))
-            .filter(Boolean);
-        const timestamps = sourceObs.map(o => o.ts).filter(t => typeof t === 'number');
-        const firstSeen = timestamps.length > 0 ? Math.min(...timestamps) : null;
-        const lastSeen = timestamps.length > 0 ? Math.max(...timestamps) : null;
+        const { firstSeen, lastSeen } = seenSpan(validSourceIds);
 
-        newConsolidated.push({
+        const entry = {
             id: nextConsolidatedId(),
-            category: validCategory(con.category),
-            claim: String(con.claim).trim(),
+            category,
+            claim,
             sources: validSourceIds,
             firstSeen,
             lastSeen,
             confidence: ['high', 'medium', 'low'].includes(con.confidence) ? con.confidence : 'medium',
+        };
+        newConsolidated.push(entry);
+        firstByClaim.set(key, entry);
+    }
+    if (repeatsFolded > 0) {
+        console.warn(`[MWT:Knowledge] The consolidation reply for "${name}" repeated ${repeatsFolded} claim(s); each was kept once.`);
+        record({
+            level: 'warn',
+            module: 'knowledge',
+            event: 'consolidation_repeats_folded',
+            detail: { repeats: repeatsFolded, claims: newConsolidated.length },
         });
     }
 
@@ -1085,6 +1122,7 @@ export function applyConsolidation(name, consolidated, sourceIds) {
         consolidatedCount: newConsolidated.length,
         archivedCount,
         totalConsolidated: file.consolidated.length,
+        repeatsFolded,
     };
 }
 
@@ -1150,6 +1188,109 @@ export function recordAutoConsolidationOutcome(name, { ok, attemptHighWater } = 
         meta.failures = readAutoConsolidationState(file).failures + 1;
     }
     return touch(file).ok;
+}
+
+// ─── Repeated claims (one reply that listed a claim twice) ───────────────────
+
+/**
+ * Identity of a consolidated claim for repeat detection: its category plus
+ * its text with case, punctuation and spacing ignored.
+ *
+ * @param {string} category
+ * @param {string} claim
+ * @returns {string}
+ */
+export function claimIdentityKey(category, claim) {
+    const text = String(claim ?? '').toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+    return `${String(category ?? '')}|${text}`;
+}
+
+/**
+ * Positions of the claims in one file that repeat an earlier claim exactly:
+ * the same {@link claimIdentityKey} and the same non-empty set of sources.
+ * Only a consolidation reply that listed a claim twice produces these
+ * ({@link applyConsolidation} folds them now; replies applied before that fix
+ * did not). The later copy adds nothing: the kept copy cites every source it
+ * cites, and those sources stay archived.
+ *
+ * Claims with the same text but different sources are NOT repeats. They are
+ * separate evidence for one behavior, and merging them changes a claim's
+ * source list, which this repair never does.
+ *
+ * @param {EvidenceFile} file
+ * @returns {Array<{index:number, keptIndex:number}>}
+ */
+function repeatedClaimPositions(file) {
+    const out = [];
+    const firstIndex = new Map();
+    (Array.isArray(file?.consolidated) ? file.consolidated : []).forEach((con, index) => {
+        if (!con || typeof con !== 'object' || !Array.isArray(con.sources) || con.sources.length === 0) return;
+        const sources = [...new Set(con.sources.map(String))].sort();
+        const key = `${claimIdentityKey(con.category, con.claim)}|${JSON.stringify(sources)}`;
+        if (firstIndex.has(key)) out.push({ index, keptIndex: firstIndex.get(key) });
+        else firstIndex.set(key, index);
+    });
+    return out;
+}
+
+/**
+ * Read-only: list the consolidated claims that repeat an earlier claim with
+ * the same text and the same sources (see {@link repeatedClaimPositions}).
+ *
+ * @param {string} [name] — one NPC; omit for every NPC in this chat
+ * @returns {Array<{npc:string, keptId:string, removedId:string, category:string, sources:number}>}
+ */
+export function findRepeatedClaims(name) {
+    const map = getEvidenceMap();
+    const names = name == null ? Object.keys(map) : [name];
+    const rows = [];
+    for (const npc of names) {
+        const file = map[npc];
+        if (!file) continue;
+        for (const { index, keptIndex } of repeatedClaimPositions(file)) {
+            const con = file.consolidated[index];
+            rows.push({
+                npc,
+                keptId: file.consolidated[keptIndex].id,
+                removedId: con.id,
+                category: con.category,
+                sources: con.sources.length,
+            });
+        }
+    }
+    return rows;
+}
+
+/**
+ * Remove the repeats {@link findRepeatedClaims} lists, in one checked commit.
+ * The repeats are found again here rather than taken from a preview, so a
+ * claim edited or deleted since the preview is judged as it is now. No source
+ * moves: the kept copy still cites every removed copy's sources.
+ *
+ * @param {string} [name] — one NPC; omit for every NPC in this chat
+ * @returns {{ok:boolean, removed:number, npcs:string[], reason?:string}}
+ */
+export function removeRepeatedClaims(name) {
+    const map = getEvidenceMap();
+    const names = name == null ? Object.keys(map) : [name];
+    let removed = 0;
+    const npcs = [];
+    for (const npc of names) {
+        const file = map[npc];
+        if (!file) continue;
+        const drop = new Set(repeatedClaimPositions(file).map(p => p.index));
+        if (drop.size === 0) continue;
+        file.consolidated = file.consolidated.filter((_, index) => !drop.has(index));
+        if (file.meta && typeof file.meta === 'object') file.meta.updatedAt = Date.now();
+        removed += drop.size;
+        npcs.push(npc);
+    }
+    if (removed === 0) return { ok: true, removed: 0, npcs: [] };
+    const saved = saveEvidenceMap();
+    return saved.ok
+        ? { ok: true, removed, npcs }
+        : { ok: false, removed: 0, npcs: [], reason: saved.reason || 'Evidence could not be saved.' };
 }
 
 /**

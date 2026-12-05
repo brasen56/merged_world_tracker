@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { applyPrunePlan, applyRelinkPlan, collectGuardedMaintenanceFindings, collectMaintenanceFindings, maintenanceActions } from '../dashboard/maintenance.js';
-import { renderOverviewPane, wireOverviewPane } from '../dashboard/render.js';
+import { renderMaintenanceFindings, renderOverviewPane, wireOverviewPane } from '../dashboard/render.js';
 import { hideModal } from '../core/modal.js';
 import { bumpEpoch, captureScope, _resetEpoch } from '../core/scope.js';
 import { resetCoreStubs, setFakeChat } from './stubs/core.js';
@@ -19,6 +19,7 @@ const clean = {
     auditNpcIdentities: async () => [],
     getRegistry: () => ({ Mira: {} }),
     getDeletedIntentions: () => [],
+    findRepeatedClaims: () => [],
 };
 
 // The Phase 4 write guards route their scope checks through the real
@@ -122,6 +123,36 @@ describe('Overview maintenance findings', () => {
             byKind: { 'untracked-entry': 2, 'ambiguous-name': 1 },
             registryEmpty: true,
         });
+    });
+
+    test('repeated Growth claims are counted per NPC and point at the guarded console tool', async () => {
+        const [finding] = await collectMaintenanceFindings({
+            ...clean,
+            findRepeatedClaims: () => [
+                { npc: 'Ezra', keptId: 'con-073', removedId: 'con-095', category: 'trait', sources: 6 },
+                { npc: 'Ezra', keptId: 'con-074', removedId: 'con-096', category: 'trait', sources: 2 },
+                { npc: 'Derek', keptId: 'con-010', removedId: 'con-030', category: 'value', sources: 1 },
+            ],
+        });
+        expect(finding).toMatchObject({
+            kind: 'repeated-claims',
+            count: 3,
+            byNpc: { Ezra: 2, Derek: 1 },
+            command: 'MWT.evidence.repeatedClaims() / MWT.evidence.removeRepeatedClaims()',
+        });
+        const html = renderMaintenanceFindings([finding]);
+        expect(html).toContain('Repeated claims');
+        expect(html).toContain('3 Growth claims repeat an earlier claim word for word and cite the same sources (Ezra 2, Derek 1).');
+        // Read-only finding: no Preview button, the console tool previews first.
+        expect(html).not.toContain('data-maintenance-action');
+    });
+
+    test('a failed repeated-claims audit is isolated like the others', async () => {
+        const findings = await collectMaintenanceFindings({
+            ...clean,
+            findRepeatedClaims: () => { throw new Error('evidence store unreadable'); },
+        });
+        expect(findings).toEqual([{ kind: 'maintenance-error', source: 'repeated claims audit', error: 'evidence store unreadable' }]);
     });
 
     test('reads the profiles book once for both profile audits', async () => {

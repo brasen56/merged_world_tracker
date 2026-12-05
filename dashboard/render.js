@@ -152,6 +152,14 @@ function describeIdentities(finding) {
     return { summary: sentences.join(' '), review: [] };
 }
 
+function describeRepeatedClaims(finding) {
+    const perNpc = Object.entries(finding.byNpc || {}).map(([npc, n]) => `${npc} ${n}`);
+    return {
+        summary: `${countText(finding.count, 'Growth claim')} repeat an earlier claim word for word and cite the same sources${perNpc.length ? ` (${perNpc.slice(0, 3).join(', ')}${perNpc.length > 3 ? ` and ${perNpc.length - 3} more` : ''})` : ''}. A consolidation reply listed them twice. Removing the copies loses no evidence; regenerate those profiles afterwards.`,
+        review: [],
+    };
+}
+
 function describeGeneric(finding) {
     return { summary: `${countText(finding.count, 'finding')}.`, review: [] };
 }
@@ -160,6 +168,7 @@ const MAINTENANCE_KINDS = {
     'duplicate-profiles': { label: 'Duplicate profiles', describe: describeDuplicates },
     'relink-candidates': { label: 'Profile links', describe: describeRelink },
     'npc-identity-audit': { label: 'NPC identities', describe: describeIdentities },
+    'repeated-claims': { label: 'Repeated claims', describe: describeRepeatedClaims },
 };
 
 function renderReview(items) {

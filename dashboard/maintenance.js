@@ -4,7 +4,7 @@ import { auditNpcIdentities, auditProfiles, planProfilePrune, planProfileRelink 
 import { deleteProfileEntries, listProfileEntries } from '../knowledge/lorebook.js';
 import { getRegistry, getProfileUid, setProfileUid } from '../knowledge/registry.js';
 import { clearDeletedIntentions, getDeletedIntentions } from '../interiority/data.js';
-import { clearAllEvidence, findOrphanedProfiles, getEvidenceMap, orphanedProfilesWarning } from '../knowledge/evidence.js';
+import { clearAllEvidence, findOrphanedProfiles, findRepeatedClaims, getEvidenceMap, orphanedProfilesWarning } from '../knowledge/evidence.js';
 import { flushBook } from '../knowledge/store.js';
 import { getLorebookName } from '../knowledge/scope.js';
 import { scopeStillCurrent } from '../core/scope.js';
@@ -31,6 +31,7 @@ export async function collectMaintenanceFindings({
     planProfileRelink: buildRelinkPlan = planProfileRelink,
     auditNpcIdentities: readNpcAudit = auditNpcIdentities,
     getRegistry: readRegistry = getRegistry,
+    findRepeatedClaims: readRepeatedClaims = findRepeatedClaims,
 } = {}) {
     const findings = [];
     // Both profile audits read the same book: one read per collection.
@@ -95,6 +96,21 @@ export async function collectMaintenanceFindings({
         }
     } catch (error) {
         findings.push(errorFinding('NPC identity audit', error));
+    }
+
+    try {
+        const repeats = readRepeatedClaims();
+        if (repeats.length) {
+            findings.push({
+                kind: 'repeated-claims',
+                count: repeats.length,
+                byNpc: countBy(repeats, 'npc'),
+                command: 'MWT.evidence.repeatedClaims() / MWT.evidence.removeRepeatedClaims()',
+                rows: repeats,
+            });
+        }
+    } catch (error) {
+        findings.push(errorFinding('repeated claims audit', error));
     }
 
     return findings;

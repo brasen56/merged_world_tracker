@@ -8,7 +8,8 @@ coverage is in `test/growth_input_budget.test.js`,
 and `test/auto_consolidation.test.js`. Live-backend estimate/usage QA remains
 pending. Part B includes the evidence view and Phase 3 batching/window
 fitting; automated batching coverage is in `test/growth_batch_budget.test.js`.
-Live-backend Part B QA remains pending.
+Live-backend Part B QA remains pending. Part D (§12), fitted message windows
+for the other Knowledge calls, came out of that QA and needs sign-off.
 **Date:** 2026-12-04
 **Source:** host testing with a local model that has a 32k context window:
 Generate Profile sent about 80k tokens. Reviewing that led to a second gap:
@@ -548,6 +549,54 @@ the same §6.7 consequence. It catches only word-for-word repeats, and model
 rewording usually defeats it, which is the same limit the raw-capture dedup
 notes. Build it only if the snippet shows it would matter.
 
+**Measured 2026-12-05 (host QA):**
+
+| NPC | Claims | Raw | Exact duplicates | Near-duplicate pairs |
+| --- | --- | --- | --- | --- |
+| Derek Sandhorn | 584 | 9 | 14 | 14 |
+| Ezra Blackwell | 524 | 52 | 39 | 66 |
+| Ranger | 132 | 20 | 0 | 0 |
+| Dr. Yusef Okonkwo | 18 | 57 | 0 | 0 |
+| Tavis | 18 | 18 | 0 | 0 |
+
+- **The exact duplicates were a bug, not rewording.** Every exact pair on
+  Ezra cites identical sources, and the copies sit at fixed id offsets:
+  con-073 to con-094 repeat 22 ids later, con-146 to con-162 repeat 17 ids
+  later, and 22 + 17 = 39. Two consolidation replies each listed their
+  claims twice. Both second copies stop one claim short, which fits a reply
+  cut off at Max Tokens. `applyConsolidation` accepted every copy because
+  the cited raws stay in `raw[]` until its loop ends. Derek's near pairs
+  equal his exact pairs, so his are probably the same; not yet checked.
+- **Fixed 2026-12-05.** `applyConsolidation` keeps one copy of each claim per
+  reply and folds any extra sources into it. It reports the count
+  (`repeatsFolded`, the `consolidation_repeats_folded` diagnostics event,
+  and a note on the Consolidate result). For copies already stored,
+  `MWT.evidence.repeatedClaims()` lists them,
+  `MWT.evidence.removeRepeatedClaims()` previews, and
+  `removeRepeatedClaims(true)` removes them; Overview lists them as a
+  finding. Only copies with the same text and the same sources are removed,
+  so no source list changes and §6.7 does not apply.
+- **The cross-pass fold above stays unbuilt.** On Ezra every exact duplicate
+  was a loop copy, so it would have caught nothing more. Revisit only if
+  Derek's copies turn out to cite different sources.
+- **Rewording is real, so Part C is worth building.** Ezra's top 30 near
+  pairs (stop words removed, threshold 0.4) come to about nine groups once
+  the loop copies are set aside:
+  - clear restatements: con-132/146, 072/094, 034/120, 033/086,
+    049/088/141, 052/138, 063/090;
+  - judgment calls: dominance that masks panic vs masks needs (074/091),
+    admitting fear vs showing weakness (084/090), analysis as a shield
+    (066/089), honesty vs self-reporting guilt (034/140);
+  - must stay separate: gestures against his own body vs dominance over
+    someone else (076/091), and escalating dominance when Alex is distressed
+    (147 vs 091), which may be a change over time (§6.2).
+- **What that means for Part C's design.** The approval step (§10.3) is
+  needed: about a third of the groups are judgment calls. Word overlap picks
+  candidates but does not decide merges (§10.4). The merge prompt must keep
+  the most specific qualifiers from the originals ("even during intense
+  moments") rather than the vaguest wording they share; add that rule to
+  §6.3 when Part C is built.
+
 ---
 
 ## 7. Invariants
@@ -578,7 +627,9 @@ notes. Build it only if the snippet shows it would matter.
 - Budgeted inputs for non-Growth Knowledge calls (scans, Enrich, field
   refresh, relationships, cleanup reviews). They get the guard only. Their
   inputs are bounded by message windows and entry sizes, and they have not
-  been measured.
+  been measured. **Reopened by §12 (Part D)** for the calls that read a
+  message window, after host QA found Enrich over budget on a 32k model. The
+  cleanup reviews stay guard-only.
 - Capture rate and the observation counts themselves.
 - The main-chat injection budget (`core/budget.js`).
 
@@ -745,3 +796,222 @@ Ranger: refused before sending. ({"module":"knowledge","mode":"local","ok":false
 
 Tavis: Sent. (contextLimit 32,768 · outputReserve 8,000 · margin 3,277 · inputAllowance 21,491 · inputEstimate 5,801 · needed 17,078 · guardRan true)
 
+Host QA for Phase B:
+
+- Generate: Passed; "Profile generated from existing evidence. Fitted to the Knowledge model's context: 273 of 593 evidence items used. 269 items use lean receipts. 107 sample sets reduced."
+- Psychoanalyze: Passed; "Psychoanalytic portrait generated. Fitted to the Knowledge model's context: 113 of 593 evidence items used. 109 items use lean receipts. 67 sample sets reduced."
+- Draft: Passed; "Dossier lines staged. Close this window to review, then Accept & Write or Dismiss. Nothing written yet. Fitted to the Knowledge model's context: 194 of 593 evidence items used. 85 items use lean receipts. 105 sample sets reduced."
+
+NOTE: Bug found. runNpcEnrich was rejected for being over the context capacity AND did a retry. (Commit: 99b5ba2) The refusal is correct under §8. This reopens that.
+
+---
+
+## 12. Addendum — Part D: fitted message windows for the other Knowledge calls
+
+**Status:** scoped 2026-12-04 from Part B host QA; needs sign-off.
+**Reopens:** the §8 exclusion "Budgeted inputs for non-Growth Knowledge
+calls", for the calls that read a message window. The cleanup reviews stay
+guard-only.
+**Depends on:** Phase 1 (the guard), Phase 3's window fitter, and the Part B
+retry fix: a guard refusal is never retried.
+
+### 12.1 What host QA found
+
+On the 32k model (input allowance 21,491 tokens), Enrich is refused before
+sending every time. The refusal is correct; that is Part A doing its job. But
+the user has no remedy short of a larger model. Enrich sends the current
+entry, world state, chronicle and a fixed 50-message window, and nothing in
+it shrinks to fit.
+
+Update, Enrich and Field refresh also retried after the refusal. That is the
+bug noted under Host QA for Phase B, and it is fixed there, not here.
+
+§8 excluded these calls because they "have not been measured". This is the
+measurement.
+
+### 12.2 The window is shared, not Enrich's
+
+Every Knowledge call that reads chat sends the same 50-message window. Only
+the fixed parts differ.
+
+| Call | Where | Window | Fixed parts | Triggers | Guard refusal retried today |
+| --- | --- | --- | --- | --- | --- |
+| Scan | `knowledge/lorebook.js:1555` | `getRecentMessages()`, 50 | tracked-NPC list; a projection per major NPC (dossier mode, or compact scans that own identity); player names; world state; chronicle | manual; auto every 10 | no (the fetch is outside the `try`) |
+| State update | `:1647` | 50 | state entry | manual; auto every 5 | no |
+| Update | `:1668` | 50 | entry, world state | manual | yes (the bug) |
+| Enrich | `:1763` | 50 | entry, world state, chronicle | manual | yes (the bug) |
+| Field refresh | `:1911` | 50 | entry, world state, `<refresh_fields>` | manual | yes (the bug) |
+| Relationship extract | `knowledge/relationships.js:875` | core `getRecentMessages`, 50 | known-NPC roster | auto every 10 | no |
+
+- Enrich fails first among the per-NPC calls because it carries the most
+  fixed context. A dossier-mode Scan can carry more: each projection is
+  bounded (120-character values, 24 body lines, 5 ledger lines,
+  `lorebook.js:1404`), but their sum grows with the cast.
+- Knowledge's `getRecentMessages` (`lorebook.js:357`) counts chat slots
+  before it drops system and empty messages, so "50" can send fewer.
+- Not in scope: the cleanup reviews (`cleanup_review.js:381`,
+  `field_cleanup_review.js:74`) read no messages. The state auto-update reads
+  50 messages at `knowledge/index.js:385` only to test whether an entity is
+  named; nothing is sent, and it stays unfitted.
+
+### 12.3 Why fit rather than refuse
+
+- "Use a larger model" means Knowledge's everyday calls don't work at 32k,
+  while Growth's heaviest calls now do.
+- A window-size setting can't keep up. The fixed parts differ per call and
+  grow over time (entry, cast, chronicle), so one number either wastes
+  context or starts failing later.
+- These windows have no cursor. Each call reads "the latest messages" and
+  records nothing about what it read, so trimming the oldest can't make a
+  later call skip a message. The §5.5 cursor risk does not apply, with one
+  exception: the auto cadence (§12.4).
+- The fitter exists. `fitGrowthWindow` (`knowledge/growth_batch_budget.js:7`)
+  already binary-searches over complete prompt text, drops optional context
+  in order, honours a minimum count, and validates the final text.
+
+### 12.4 The contract
+
+**At `contextLimit` 0 nothing changes.** Every call sends exactly what it
+sends today. The fitter already returns the requested count when the limit
+is 0.
+
+**Trim the oldest, whole messages only.** Every call keeps the newest
+messages. A message is sent whole or not at all.
+
+**Optional context yields first.** When even the minimum window doesn't fit,
+drop chronicle, then world state: the capture order (Phase 3 notes). Never
+dropped: the entry being changed (Update, Enrich, Field refresh, State
+update), `<refresh_fields>`, the Scan's tracked-NPC list, projections and
+player-name exclusions, and the relationship roster. Dropping the Scan's
+projections would bring back the fill-missing-fields churn they exist to
+prevent (`buildScanEntryProjection`, `lorebook.js:1417`).
+
+**Minimum window:**
+
+| Call | Minimum | Why |
+| --- | --- | --- |
+| Manual: Scan, State update, Update, Enrich, Field refresh | 10 messages | Below this the call has too little to work from. Enrich in particular is asked to fill every field. Open item (§12.8). |
+| Auto: Scan, State update, Relationship extract | the larger of 10 and the call's cadence (`npcAutoScanEveryN`, `autoTriggerEveryN`, `relationshipAutoExtractEveryN`) | A window shorter than the cadence leaves messages between runs that no run ever sees. This is the one cursor-like risk here. |
+
+The minimum is capped at the requested window and at the messages available,
+so a short chat is never refused for being short. It counts the same chat
+slots as the window. Scan uses the auto rule only when `trigger` is `'auto'`.
+
+**When the minimum doesn't fit,** refuse with Part A's error and send
+nothing. The message adds that even the minimum window did not fit beside
+the fixed parts, and that a larger context or a smaller response reserve
+(Max Tokens) is the remedy.
+
+**Retries refit.** Attempt 2 appends a reminder (State update appends the
+rejection reason), so it is longer than attempt 1. Attempt 2 is fitted again
+with that text included, bounded by attempt 1's window: it may send fewer
+messages, never more. Reserving fixed headroom instead doesn't work, because
+a shape-error reason (`retryReasonFor`) has no fixed length. Without the
+refit, a window fitted to the limit passes on attempt 1 and is refused on
+attempt 2.
+
+**The reduction is stated** (§7: nothing is cut silently):
+
+- Manual calls: the status line adds "Fitted to the Knowledge model's
+  context: 22 of 50 messages used", plus "chronicle left out" or "world
+  state left out" when one was dropped. This includes the no-change lines,
+  since "no new info" from 22 messages is a different finding from 50
+  (`render.js` Scan :446, Update :840/:860, Enrich :904, State update
+  :1146/:1180, Field refresh :2583–:2608).
+- Auto calls: no toast for a reduction, since it would fire every run. The
+  api-call record carries messages requested, messages sent and any dropped
+  context.
+
+### 12.5 Auto refusals
+
+With fitting, an auto call is refused only when the fixed parts plus the
+cadence minimum don't fit. That is rarer, but it repeats every run until
+something changes. Today:
+
+- auto Scan and auto State update failures go to the console only
+  (`knowledge/index.js:505`, `:449`), so the user never learns that scans
+  stopped;
+- a Relationship extract failure toasts every run (`index.js:577`).
+
+Neither has the backoff §4.4 gave auto-consolidation. Proposal: a guard
+refusal on an auto path toasts once per call type per chat, is recorded in
+diagnostics every time, and stays quiet until a run of that type succeeds.
+Open item (§12.8).
+
+### 12.6 Implementation notes
+
+- **Generalise the fitter.** Move `fitGrowthWindow` and the optional-context
+  drop into `knowledge/input_budget.js` under neutral names, with neutral
+  cancellation text. Keep the Growth names as aliases so Growth callers and
+  tests don't change. Clamp `minimumCount` to `count`: today a minimum above
+  the count is returned as is.
+- **Messages as a list.** Add a lines form of Knowledge's
+  `getRecentMessages` (formatted lines, oldest first) and keep the string
+  form as its join. Relationship extract needs the same from core
+  `getRecentMessages` (`core/context.js:98`). Each call builds its content
+  from `lines.slice(-n)`.
+- **Build the fixed parts once.** Scan loads entries asynchronously; build
+  that section before fitting so each measurement varies only the window.
+- **Cost:** under ten full-text measurements per call, as for capture.
+- **Return the fit** on each result (`messagesUsed`, `messagesRequested`,
+  `contextDropped`) so `render.js` can state it.
+
+### 12.7 Acceptance criteria
+
+Automated:
+
+- At `contextLimit` 0, each call's request text is byte-identical to today.
+- Fitted windows drop the oldest whole messages and keep the newest.
+- Chronicle goes before world state; the mandatory parts are never dropped;
+  a minimum that can't fit refuses with no transport call.
+- An auto call never fits below its cadence minimum. A fixture where the
+  limit allows fewer messages than the cadence refuses instead.
+- The minimum is capped at the available messages.
+- Attempt 2 refits with its reminder and never sends more messages than
+  attempt 1. A fixture where attempt 1 fits exactly and the reminder
+  overflows succeeds on attempt 2 with fewer messages.
+- A guard refusal is never retried (pinned by the Part B retry fix).
+- Each manual result states the reduction, including no-change results.
+
+Host QA, on the 32k model with `contextLimit` set:
+
+- Enrich, Update, Field refresh, manual Scan and State update succeed on the
+  Derek chat and state their reduction.
+- Auto Scan at the default cadence runs at least ten times with no refusal,
+  and the diagnostics show every window at or above the cadence.
+- Enrich on a fitted window: spot-check that unsupported fields stay unknown
+  rather than invented.
+- With `contextLimit` 0, the same calls behave as before.
+
+### 12.8 Open questions for review
+
+1. **Manual minimum.** 10 messages for every manual call, or higher for
+   Enrich, which is asked to fill every field?
+2. **Where the reduction shows.** Status line only, or on the staging card
+   too? Enrich and Update results are reviewed later, after the status line
+   is gone.
+   - Let's try for the staging card as well
+3. **Auto refusals.** Toast once per call type per chat (§12.5), or a
+   backoff like auto-consolidation's?
+4. **Enrich wording.** The prompt says "even from the full history"
+   (`knowledge/prompts.js:256`), and the docblock (`lorebook.js:1752`) and
+   button comment (`render.js:875`) say it reads full chat history. None of
+   that was true at 50 messages, and it is less true once the window is
+   fitted. Change the prompt to "from the entry and messages provided"?
+   - Yes. We need to reword the prompt.
+
+### 12.9 Not in scope
+
+- The cleanup reviews: no message window; guard only.
+- The Scan's fixed part on a very large cast. Projections are bounded per
+  NPC, not in total; if the fixed parts alone don't fit, Scan refuses.
+- An existing gap: a cadence above 50 already leaves messages that no auto
+  run sees, because the window is 50. Unchanged here.
+- A per-call output reserve. Max Tokens (8,000 by default) is a quarter of a
+  32k context, and Enrich's reply is one dossier. Worth a later look; not
+  needed for this.
+
+### 12.10 Phase
+
+Phase 3b: after the Part B retry fix, before Phase 5 host QA closes.
+Independent of Part C.

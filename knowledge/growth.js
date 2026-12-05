@@ -907,7 +907,7 @@ export async function runConsolidation(name, opts = {}) {
             pool = pool.slice(batch.length);
             if (!manualBatches) break;
         }
-        const totals = { consolidatedCount: 0, archivedCount: 0, totalConsolidated: 0,
+        const totals = { consolidatedCount: 0, archivedCount: 0, totalConsolidated: 0, repeatsFolded: 0,
             consolidated: [], batchesApplied: 0, totalBatches: batches.length + (fittingError ? 1 : 0) };
         try {
             for (const batch of batches) {
@@ -919,6 +919,7 @@ export async function runConsolidation(name, opts = {}) {
                 const stats = applyConsolidation(name, consolidated, sourceIds);
                 totals.consolidatedCount += stats.consolidatedCount;
                 totals.archivedCount += stats.archivedCount;
+                totals.repeatsFolded += stats.repeatsFolded || 0;
                 totals.totalConsolidated = stats.totalConsolidated;
                 totals.consolidated.push(...consolidated);
                 totals.batchesApplied++;
