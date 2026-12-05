@@ -42,8 +42,18 @@ test('consolidated inline edits save to the correct tier and disable merging', a
     editor.dispatchEvent(new Event('blur'));
     await vi.waitFor(() => expect(getEvidenceFile('Mara').consolidated[0].editedAt).toBeTypeOf('number'));
     expect(getEvidenceFile('Mara').consolidated[0].claim).toBe('Hand-authored watch');
-    await refreshOpenGrowthModal('Mara');
     expect(document.querySelector('#kt-growth-merge').disabled).toBe(true);
+});
+
+test.each(['.kt-growth-con-del-btn', '.kt-growth-con-expand-btn'])('%s immediately updates merge eligibility', async selector => {
+    vi.stubGlobal('confirm', () => true);
+    try {
+        await refreshOpenGrowthModal('Mara');
+        expect(document.querySelector('#kt-growth-merge').disabled).toBe(false);
+        document.querySelector(selector).click();
+        await vi.waitFor(() => expect(document.querySelector('#kt-growth-merge').disabled).toBe(true));
+        expect(getEvidenceFile('Mara').consolidated).toHaveLength(1);
+    } finally { vi.unstubAllGlobals(); }
 });
 
 test('focusing and blurring unchanged text keeps claims eligible for merge proposals', async () => {

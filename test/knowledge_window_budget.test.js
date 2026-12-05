@@ -8,6 +8,7 @@ import { runRelationshipExtract } from '../knowledge/relationships.js';
 import { createKnowledgeWindow, fitKnowledgeWindow, knowledgeWindowNotice } from '../knowledge/input_budget.js';
 import { clearAutoBudgetRefusal, notifyAutoBudgetRefusal } from '../knowledge/auto_budget_notice.js';
 import { buildStagingItems, mergeScanResults } from '../knowledge/staging.js';
+import { getLastApiCall } from '../core/diagnostics.js';
 
 const entry = '[Dossier] Mara | Human | Watcher\nRole: Watcher';
 const calls = [
@@ -141,6 +142,34 @@ test('fitting cannot dispatch an empty suffix after dropping the only narrative 
     const window = createKnowledgeWindow(['Mara: Message oversized', ...Array(10).fill('')]);
     vi.spyOn(core, 'estimateTokens').mockImplementation(text => text.includes('oversized') ? 10000 : 1);
     await expect(window.fit('', text => text)).rejects.toMatchObject({ _isInputBudgetError: true, _noRetry: true });
+    expect(getLastApiCall('knowledge')).toMatchObject({ mode: 'local', ok: false,
+        errorClass: '_isInputBudgetError', requestDiagnostics: { messagesUsed: 11 } });
+});
+
+test('minimum suffix includes the newest usable message before dropping optional context', async () => {
+    vi.spyOn(core, 'estimateTokens').mockImplementation(text => text.length);
+    const window = createKnowledgeWindow(['Mara: narrative'.padEnd(100, '.'), ...Array(10).fill('')], { chronicle: 'c'.repeat(250) });
+    const text = await window.fit('', (messages, context) => context.chronicle + messages);
+    expect(text).toBe('Mara: narrative'.padEnd(100, '.'));
+    expect(window.metadata()).toMatchObject({ messagesUsed: 11, contextDropped: ['chronicle'] });
+});
+
+test('an entirely empty window records a local refusal diagnostic', async () => {
+    const window = createKnowledgeWindow(['', ''], {}, { trigger: 'manual' });
+    await expect(window.fit('', text => text)).rejects.toThrow('No usable recent messages');
+    expect(getLastApiCall('knowledge')).toMatchObject({ mode: 'local', ok: false, trigger: 'manual',
+        errorClass: '_isInputBudgetError', requestDiagnostics: { messagesRequested: 2, messagesUsed: 2 } });
+});
+
+test('disabled budgeting preserves the legacy speaker line for stripped-only messages', async () => {
+    saveSettings({ contextLimit: 0 });
+    core.setFakeChat([{ name: 'Mara', mes: '<details><summary>Tracker</summary>hidden</details>' }, {}, {}]);
+    expect(getRecentMessageLines()).toEqual(['Mara: ']);
+    expect(getRecentMessages()).toBe('Mara: ');
+    core.setFakeApi(request => { requests.push(request); return '{"new_minor":[],"new_major":[],"update_minor":[],"update_major":[]}'; });
+    await runScan();
+    expect(requests).toHaveLength(1);
+    expect(requests[0].userContent).toContain('Mara: ');
 });
 
 test('relationship budgeting sees the full slot count before the legacy character cap', async () => {

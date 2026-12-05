@@ -2,7 +2,7 @@ import { beforeEach, afterEach, expect, test, vi } from 'vitest';
 import * as core from './stubs/core.js';
 import { getEvidenceFile, saveEvidenceMap, applyClaimMerges, unmergeConsolidated,
     updateConsolidated, nextObsId, expandConsolidated, mergeEvidenceFiles, deleteRawObservation,
-    validateClaimMerges, removeRepeatedClaims } from '../knowledge/evidence.js';
+    validateClaimMerges, removeRepeatedClaims, clearEvidence, clearAllEvidence } from '../knowledge/evidence.js';
 import { checkConsolidated, knowledgeEvidenceSchema } from '../knowledge/schema.js';
 import { buildProfileEvidenceView } from '../knowledge/growth_timeline.js';
 import { proposeClaimMerges, approveClaimMerges, clusterMergeClaims, mergeSourceMessageSummary } from '../knowledge/growth_merge.js';
@@ -170,7 +170,15 @@ test.each([
     expect(result.plan.sections.knowledgeEvidence.Mara.consolidated).toEqual([
         ...(current?.length ? current : [incoming[0]]), claim(9),
     ]);
-    expect(result.summary.knowledgeEvidence.conflicts).toBe(1);
+    // Conflicts already inside the imported file are now caught by validation,
+    // before the destination merge runs, and preserved in quarantine instead.
+    const importConflict = current === null || current.length === 0;
+    expect(result.summary.knowledgeEvidence.conflicts).toBe(importConflict ? 0 : 1);
+    if (importConflict) {
+        expect(result.validation.quarantine.knowledgeEvidence).toEqual(expect.arrayContaining([
+            expect.objectContaining({ reasonCode: 'consolidated-invalid-history', raw: claim(1) }),
+        ]));
+    }
     expect(result.summary.knowledgeEvidence.skipped).toEqual([
         expect.objectContaining({ reason: expect.stringContaining('merge history') }),
     ]);
@@ -292,7 +300,49 @@ test('capture timestamps and missing receipts are unknown, not distinct source m
         { id: 'c', msgKey: 'same' }, { id: 'd', msgKey: 'same' },
         { id: 'e', ts: 3, tsSource: 'message' },
     ] }, [{ sources: ['a', 'b', 'c', 'd', 'e', 'missing'] }]))
-        .toEqual({ sourceMessages: 2, unknownSources: 3 });
+        .toEqual({ sourceMessages: 3, unknownSources: 2 });
+});
+
+test.each([['single NPC', clearEvidence], ['all NPCs', clearAllEvidence]])('claim IDs survive evidence reset: %s', (_label, reset) => {
+    const initial = seed('Mara', [claim(1), claim(2)]);
+    applyClaimMerges('Mara', [group()], initial.consolidated);
+    expect(reset('Mara')).toBeTruthy();
+    core.getChatMeta().knowledge_growth_evidence = structuredClone(core.getChatMeta().knowledge_growth_evidence);
+    expect(nextObsId(getEvidenceFile('Mara'), 'consolidated')).toBe('con-004');
+    // Legacy files may have no persisted watermark, including nested IDs.
+    seed('Mara', [claim(5, { mergedFrom: [claim(20), claim(21)] })]);
+    delete getEvidenceFile('Mara').meta.consolidatedHighWater;
+    reset('Mara');
+    expect(nextObsId(getEvidenceFile('Mara'), 'consolidated')).toBe('con-022');
+});
+
+test.each([false, true])('file validation reserves IDs across claim trees (reverse=%s)', reverse => {
+    const merged = claim(3, { mergedFrom: [claim(1), claim(2)] });
+    const claims = reverse ? [claim(1), merged] : [merged, claim(1)];
+    const result = knowledgeEvidenceSchema.validate({ Mara: { consolidated: [...claims, claim(4)] }, Other: { consolidated: [claim(1)] } });
+    expect(result.data.Mara.consolidated).toEqual([claims[0], claim(4)]);
+    expect(result.data.Other.consolidated).toEqual([claim(1)]);
+    expect(result.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'consolidated-invalid-history' })]));
+});
+
+test('four claims fitting three per request are sent as two pairs', async () => {
+    seed('Mara', [claim(1), claim(2), claim(3), claim(4)]);
+    saveSettings({ contextLimit: 1000, maxTokens: 100 });
+    vi.spyOn(core, 'estimateTokens').mockImplementation(text => text.includes('<claims>') ? (text.match(/\[con-/g) || []).length * 250 : 1);
+    const requests = [];
+    core.setFakeApi(request => { requests.push(request); return '{"merges":[]}'; });
+    const review = await proposeClaimMerges('Mara');
+    expect(review).toMatchObject({ batches: 2, split: true });
+    expect(requests.map(request => request.userContent.match(/\[con-\d+\]/g)))
+        .toEqual([['[con-001]', '[con-002]'], ['[con-003]', '[con-004]']]);
+});
+
+test('merge review uses timeline validity for legacy timestamp receipts', () => {
+    const raw = [{ id: 'a', ts: 100, verified: true }, { id: 'b', ts: 200 },
+        { id: 'c', ts: 300, capturedAt: 310 }, { id: 'd', ts: 400, verified: false },
+        { id: 'e', ts: 500, tsSource: 'cited' }, { id: 'f', ts: 0 }];
+    expect(mergeSourceMessageSummary({ raw }, [{ sources: raw.map(o => o.id) }]))
+        .toEqual({ sourceMessages: 2, unknownSources: 4 });
 });
 
 test('future evidence is skipped before walking malformed history; other sections still restore', () => {

@@ -52,7 +52,10 @@ export function createKnowledgeWindow(lines, context = {}, { trigger = null, cad
     const messagesRequested = lines.length;
     let messagesUsed = messagesRequested;
     const contextDropped = [];
-    const minimumCount = Math.min(messagesRequested, trigger === 'auto' ? Math.max(10, 2 * cadence) : 10);
+    const newestUsable = lines.findLastIndex(line => typeof line === 'string' && line.trim());
+    const minimumCount = Math.min(messagesRequested, Math.max(
+        trigger === 'auto' ? Math.max(10, 2 * cadence) : 10,
+        newestUsable < 0 ? 0 : messagesRequested - newestUsable));
     const metadata = () => ({ messagesRequested, messagesUsed, contextDropped: [...contextDropped],
         chronicleDropped: contextDropped.includes('chronicle'), worldStateDropped: contextDropped.includes('worldState') });
     return {
@@ -69,6 +72,10 @@ export function createKnowledgeWindow(lines, context = {}, { trigger = null, cad
                 },
             });
             if (!messagesUsed || !lines.slice(-messagesUsed).some(line => typeof line === 'string' && line.trim())) {
+                recordApiCall({ module: 'knowledge', mode: 'local', ok: false,
+                    errorClass: '_isInputBudgetError', requestDiagnostics: metadata(),
+                    ...(trigger ? { trigger } : {}), retries: 0, status: null,
+                    durationMs: 0, usage: null });
                 throw Object.assign(new Error('No usable recent messages remain in the fitted Knowledge window. Nothing was sent.'),
                     { _isInputBudgetError: true, _noRetry: true });
             }

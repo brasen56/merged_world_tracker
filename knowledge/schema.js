@@ -446,9 +446,16 @@ export function validateKnowledgeEvidenceData(data) {
             continue;
         }
         const next = { ...file, npc: isNonEmptyString(file.npc) ? file.npc : name };
+        const claimIds = new Set();
         for (const [tier, check] of [
             ['raw', record => checkObservation(record, 'Raw')],
-            ['consolidated', checkConsolidated],
+            ['consolidated', record => {
+                // Reject a whole conflicting tree without reserving its other IDs.
+                const ids = new Set(claimIds);
+                const finding = checkConsolidated(record, new Set(), 0, ids);
+                if (!finding) for (const id of ids) claimIds.add(id);
+                return finding;
+            }],
             ['archivedRaw', record => checkObservation(record, 'Archived raw')],
         ]) {
             if (file[tier] === undefined) continue;

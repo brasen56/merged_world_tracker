@@ -23,7 +23,7 @@ import { growthFitNotice } from './growth_view_budget.js';
 import { appendGrowthApprovalToBook, readGrowthHistoryContainer } from './growth_history.js';
 import { growthEchoStatus } from './growth_lineage.js';
 import { beginStoreTransaction, withStoreLock } from './store.js';
-import { getEvidenceFile } from './evidence.js';
+import { getEvidenceFile, isClaimMergeEligible } from './evidence.js';
 import { GROWTH_DOSSIER_CEILINGS } from './growth_dossier_state.js';
 import {
     GROWTH_ITEM_TYPE, assertGrowthReviewCurrent, buildGrowthReviewContent,
@@ -1518,6 +1518,17 @@ function growthContentSafeToRerender(modal) {
  * lorebook, and the evidence section is editable (claim text, delete, promote
  * to canon) so the user can correct the model before saving.
  */
+function hasMergeEligiblePair(name) {
+    const counts = new Map();
+    for (const claim of getEvidenceFile(name, false)?.consolidated || []) {
+        if (!isClaimMergeEligible(claim)) continue;
+        const count = (counts.get(claim.category) || 0) + 1;
+        if (count >= 2) return true;
+        counts.set(claim.category, count);
+    }
+    return false;
+}
+
 function renderGrowthProfileContent(name, observations, profile, canon, truncated = false, existingProfile = null, captureStats = null, overrides = []) {
     const obsByCategory = { trait: [], value: [], speech: [] };
     for (const o of observations) {
@@ -1572,7 +1583,7 @@ function renderGrowthProfileContent(name, observations, profile, canon, truncate
                 <button class="mwt-btn mwt-btn-primary" id="kt-growth-capture" title="Extract new behavioral evidence (observations + verbatim quotes) from recent messages and append it to the evidence store. One API call."><span aria-hidden="true">🔍</span> Capture Evidence</button>
                 <button class="mwt-btn mwt-btn-primary" id="kt-growth-regenerate" title="Synthesize the profile from existing evidence (no re-capture). One API call. Disabled if no evidence on file." ${observations.length === 0 ? 'disabled' : ''}><span aria-hidden="true">📝</span> Generate Profile</button>
                 <button class="mwt-btn" id="kt-growth-consolidate" title="Distill raw observations into consolidated claims. Consumed raw entries are archived. Disabled if fewer than 2 non-canon raw observations." ${nonCanonRawCount < 2 ? 'disabled' : ''}><span aria-hidden="true">🔗</span> Consolidate</button>
-                <button class="mwt-btn" id="kt-growth-merge" title="Propose duplicate-claim groups for approval. Edited claims are excluded." ${Object.values(obsByCategory).some(list => list.filter(o => o.tier === 'consolidated' && o.editedAt == null).length >= 2) ? '' : 'disabled'}>Merge similar claims</button>
+                <button class="mwt-btn" id="kt-growth-merge" title="Propose duplicate-claim groups for approval. Edited claims are excluded." ${hasMergeEligiblePair(name) ? '' : 'disabled'}>Merge similar claims</button>
                 <button class="mwt-btn" id="kt-growth-backfill" title="Expand ILS summary messages back to their originals and capture evidence from the restored text (one-time/bounded)."><span aria-hidden="true">📦</span> Backfill</button>
                 <button class="mwt-btn" id="kt-growth-catchup" title="Continuously read ALL history (summarized + live) until evidence is caught up to the current chat. Fires a notification when done."><span aria-hidden="true">🚀</span> Catch Up</button>
             </div>
@@ -1645,6 +1656,10 @@ export function renderGrowthApprovalHistory(read, entityId) {
 }
 
 function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
+    const syncMergeButton = () => {
+        const button = modal.querySelector('#kt-growth-merge');
+        if (button) button.disabled = state.consolidationInFlight.has(name) || !hasMergeEligiblePair(name);
+    };
     // Every profile/evidence rerender wires again; keep history local to this
     // modal and discard late reads after navigation or another render.
     const historyScope = captureScope();
@@ -1846,7 +1861,10 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             if (!update(name, obsId, { claim: el.textContent.trim() })) {
                 el.textContent = savedText;
                 flash('Evidence edit could not be saved.', 'error');
-            } else savedText = el.textContent;
+            } else {
+                savedText = el.textContent;
+                syncMergeButton();
+            }
         });
     });
 
@@ -1889,6 +1907,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             const deleted = deleteRawObservation(name, obsId);
             if (deleted) {
                 obsEl.remove();
+                syncMergeButton();
                 flash('Observation deleted from evidence.');
             }
         });
@@ -1904,6 +1923,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             const deleted = deleteConsolidated(name, conId);
             if (deleted) {
                 btn.closest('.kt-growth-obs')?.remove();
+                syncMergeButton();
                 flash('Consolidated claim deleted.');
             }
         });
@@ -1919,6 +1939,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             const expanded = expandConsolidated(name, conId);
             if (expanded) {
                 btn.closest('.kt-growth-obs')?.remove();
+                syncMergeButton();
                 flash('Consolidated claim expanded — source observations restored to raw.');
             }
         });
@@ -1975,6 +1996,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
         } finally {
             setControlBusy(btn, false);
             btn.textContent = 'Merge similar claims';
+            syncMergeButton();
         }
     });
 

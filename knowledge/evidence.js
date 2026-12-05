@@ -502,6 +502,7 @@ export function mergeEvidenceFiles(keepName, mergeName, tag) {
 export function clearEvidence(name) {
     const file = getEvidenceFile(name, false);
     if (!file) return false;
+    const consolidatedHighWater = consolidatedIdHighWater(file);
     file.raw = [];
     file.consolidated = [];
     file.archivedRaw = [];
@@ -514,6 +515,7 @@ export function clearEvidence(name) {
     // the file. Resetting it would lose when the NPC was first enrolled and make
     // "how long has this character been tracked" unanswerable.
     file.meta = {
+        consolidatedHighWater,
         createdAt: file.meta?.createdAt ?? Date.now(),
         updatedAt: Date.now(),
         lastProfileAt: null,
@@ -536,6 +538,7 @@ export function clearAllEvidence() {
     const map = getEvidenceMap();
     let count = 0;
     for (const name of Object.keys(map)) {
+        const consolidatedHighWater = consolidatedIdHighWater(map[name]);
         map[name].raw = [];
         map[name].consolidated = [];
         map[name].archivedRaw = [];
@@ -544,6 +547,7 @@ export function clearAllEvidence() {
         map[name].enrolled = true;
         // Preserve createdAt — see clearEvidence().
         map[name].meta = {
+            consolidatedHighWater,
             createdAt: map[name].meta?.createdAt ?? Date.now(),
             updatedAt: Date.now(),
             lastProfileAt: null,
@@ -646,6 +650,17 @@ function obsIdSequence(file, tier) {
         }
         return `${prefix}${String(max).padStart(3, '0')}`;
     };
+}
+
+/** Reserve live, nested, and retired claim IDs even when evidence is cleared. */
+function consolidatedIdHighWater(file) {
+    let max = Number.isSafeInteger(file.meta?.consolidatedHighWater)
+        ? Math.max(0, file.meta.consolidatedHighWater) : 0;
+    for (const entry of walkConsolidated(file.consolidated)) {
+        const seq = obsSeq(entry.id);
+        if (seq != null) max = Math.max(max, seq);
+    }
+    return max;
 }
 
 /**

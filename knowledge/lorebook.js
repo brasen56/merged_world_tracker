@@ -367,7 +367,7 @@ export function getRecentMessageLines(count = 50) {
         if (!m.mes || m.is_system) return '';
         const name = m.is_user ? (m.name || 'User') : (m.name || 'Assistant');
         const text = stripNonNarrative(m.mes, { preserveOffScreen: false });
-        return text.trim() ? `${name}: ${text}` : '';
+        return `${name}: ${text}`;
     });
 }
 

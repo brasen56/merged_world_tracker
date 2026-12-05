@@ -4,7 +4,7 @@ import { clonePlainData } from '../core/schema.js';
 import { captureScope, scopeStillCurrent } from '../core/scope.js';
 import { isModulePausedForCurrentScope } from '../core/schema_status.js';
 import { getEvidenceFile, validateClaimMerges, applyClaimMerges, isClaimMergeEligible } from './evidence.js';
-import { buildProfileEvidenceView, formatProfileEvidence } from './growth_timeline.js';
+import { buildProfileEvidenceView, formatProfileEvidence, isPositionUnknown } from './growth_timeline.js';
 import { fitGrowthWindow } from './growth_batch_budget.js';
 import { ktFetchFromApi } from './lorebook.js';
 import { hasValidSettings } from './settings.js';
@@ -57,7 +57,7 @@ export function mergeSourceMessageCount(file, originals) {
 export function mergeSourceMessageSummary(file, originals) {
     const ids = new Set(originals.flatMap(c => c.sources || []));
     const receipts = [...(file.raw || []), ...(file.archivedRaw || [])].filter(o => ids.has(o.id));
-    const messageKey = o => o.msgKey || (o.tsSource === 'message' && Number.isFinite(o.ts) && o.ts !== 0 ? `ts:${o.ts}` : null);
+    const messageKey = o => o.msgKey || (!isPositionUnknown(o) ? `ts:${o.ts}` : null);
     const known = receipts.map(messageKey).filter(Boolean);
     const resolved = new Set(receipts.filter(o => messageKey(o)).map(o => o.id));
     return { sourceMessages: new Set(known).size, unknownSources: [...ids].filter(id => !resolved.has(id)).length };
@@ -87,7 +87,8 @@ export async function proposeClaimMerges(name, { onProgress } = {}) {
             let categoryBatches = 0;
             while (pool.length >= 2) {
                 assertCurrent(scope);
-                const count = await fitGrowthWindow(GROWTH_MERGE_PROMPT, pool.length, n => content(pool.slice(0, n)), { minimumCount: 2 });
+                let count = await fitGrowthWindow(GROWTH_MERGE_PROMPT, pool.length, n => content(pool.slice(0, n)), { minimumCount: 2 });
+                if (pool.length - count === 1 && count > 2) count--;
                 assertCurrent(scope);
                 const batch = pool.slice(0, count);
                 pool = pool.slice(count);
