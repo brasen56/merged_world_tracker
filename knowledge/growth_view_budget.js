@@ -36,7 +36,8 @@ export async function fitGrowthEvidenceRequest(file, system, buildContent, { for
     };
     const systemCost = await resolve(system);
     const contextDropped = [];
-    // Optional context is removed only when the fixed parts alone cannot fit.
+    // Remove obviously oversized fixed context first. Mandatory evidence may
+    // require further context removal after the complete view is measured.
     let fixed;
     while (true) {
         fixed = await resolve(buildContent(null));
@@ -68,6 +69,17 @@ export async function fitGrowthEvidenceRequest(file, system, buildContent, { for
         // Full-prompt tokenization is not additive. Retry a tighter view; never
         // send an oversized immutable canon/fixed payload or loop indefinitely.
         if (content.length >= previousSize || !view.items.some(o => !o.canon)) {
+            const dropped = dropContext?.();
+            if (dropped) {
+                contextDropped.push(dropped);
+                fixed = await resolve(buildContent(null));
+                assertCurrent();
+                // Refit from the newly available allowance, retaining cached
+                // evidence costs and all canon rather than slicing the prompt.
+                maxTokens = Math.max(0, allowance.inputAllowance - systemCost - fixed);
+                previousSize = Infinity;
+                continue;
+            }
             assertKnowledgeInputBudget(budget);
         }
         previousSize = content.length;

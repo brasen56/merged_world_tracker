@@ -119,6 +119,62 @@ describe('complete Growth request fitting', () => {
         await expect(fitGrowthEvidenceRequest(fixture(), 'system', content)).rejects.toMatchObject({ name: 'AbortError' });
     });
 
+    test.each([
+        { partsToDrop: ['chronicle'] },
+        { partsToDrop: ['chronicle', 'world state'] },
+    ])('drops optional context before refusing mandatory canon: $partsToDrop', async ({ partsToDrop }) => {
+        saveSettings({ contextLimit: 1000, maxTokens: 100 });
+        const file = fixture();
+        file.raw = file.raw.slice(0, 1);
+        const snapshot = structuredClone(file);
+        const parts = [...partsToDrop];
+        const buildContent = view => 'Historical baseline.\n'
+            + parts.map(part => `${part}: ${'x'.repeat(3000)}\n`).join('')
+            + (view ? formatProfileEvidence(view) : '');
+        // Fixed text fits after at most the first drop, but canon still needs room.
+        if (parts.length === 1) expect(measure('system') + measure(buildContent(null))).toBeLessThanOrEqual(800);
+        const dropContext = vi.fn(() => parts.shift());
+        const result = await fitGrowthEvidenceRequest(file, 'system', buildContent, { dropContext });
+        expect(result.view.fit.contextDropped).toEqual(partsToDrop);
+        expect(dropContext).toHaveBeenCalledTimes(partsToDrop.length);
+        expect(result.content).toContain('Historical baseline.');
+        expect(result.content).toContain(file.raw[0].claim);
+        expect(result.content).toContain(file.raw[0].quote);
+        expect(result.view.items[0].lean).toBeUndefined();
+        expect(measure('system') + measure(result.content)).toBeLessThanOrEqual(800);
+        expect(file).toEqual(snapshot);
+    });
+
+    test('keeps optional context when it fits alongside canon', async () => {
+        saveSettings({ contextLimit: 1000, maxTokens: 100 });
+        const file = fixture();
+        file.raw = file.raw.slice(0, 1);
+        const dropContext = vi.fn();
+        const result = await fitGrowthEvidenceRequest(file, 'system', view =>
+            `Chronicle retained.\n${view ? formatProfileEvidence(view) : ''}`, { dropContext });
+        expect(dropContext).not.toHaveBeenCalled();
+        expect(result.view.fit.contextDropped).toEqual([]);
+        expect(result.content).toContain('Chronicle retained.');
+    });
+
+    test('refuses impossible canon only after optional context is exhausted', async () => {
+        saveSettings({ contextLimit: 300, maxTokens: 100 });
+        let optional = 'Chronicle.';
+        const dropContext = vi.fn(() => {
+            if (!optional) return null;
+            optional = '';
+            return 'chronicle';
+        });
+        const file = fixture();
+        file.raw[0].quote = 'canon '.repeat(500);
+        const snapshot = structuredClone(file);
+        await expect(fitGrowthEvidenceRequest(file, 'system', view => optional + content(view), { dropContext }))
+            .rejects.toMatchObject({ _isInputBudgetError: true });
+        expect(optional).toBe('');
+        expect(dropContext).toHaveBeenCalled();
+        expect(file).toEqual(snapshot);
+    });
+
     test.each(['generate', 'psychoanalyze'])('%s sends a fitted request and reports the reduction', async kind => {
         saveSettings({ apiUrl: 'https://example.test', modelName: 'test-model', contextLimit: 7000, maxTokens: 100 });
         const file = fixture();
