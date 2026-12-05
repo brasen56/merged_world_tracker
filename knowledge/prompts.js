@@ -259,7 +259,7 @@ ABSOLUTE RULES:
 - Output ONLY valid JSON. Nothing before or after it. No code fences.
 - Preserve every fact already in <current_entry> — do not drop or contradict established canon.
 - Preserve FACTS, not drift: a field that has grown into an event log, interaction log, or task list is rewritten to its current concise value per the FIELD CONTRACT below — the events it accumulated stay established through the Knowledge Ledger (add any missing ones to new_knowledge), never by keeping the drifted field text.
-- Fill in EVERY dossier field below. Draw concrete inferences from the messages, world state, and the NPC's established behavior. If a field is genuinely unknowable even from the full history, keep it unknown rather than fabricating a profession, status, or history nothing supports.
+- Fill in EVERY dossier field below. Draw concrete inferences from the messages, world state, and the NPC's established behavior. If a field is genuinely unknowable from the entry and messages provided, keep it unknown rather than fabricating a profession, status, or history nothing supports.
 - The existing Knowledge Ledger in <current_entry> is kept as is, and new_knowledge is ADDED to the end of it. List ONLY facts not already represented there. Do not restate a fact already shown in their Knowledge Ledger, even reworded. Return [] when nothing new was established.
 - The Knowledge Ledger records ESTABLISHED FACTS ONLY — things that already happened or are true now. NEVER add this NPC's OWN unresolved plans or commitments ("plans to", "will", "intends to", "agrees to") to new_knowledge; record an event only after it happens. Facts about OTHER people's promises are established facts and are allowed. Future plans are tracked by a different system.
 

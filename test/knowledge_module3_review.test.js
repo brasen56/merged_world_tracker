@@ -1,3 +1,4 @@
+import { createKnowledgeWindow } from '../knowledge/input_budget.js';
 /** Review probes for the Module 3 (Knowledge) findings (docs/TODO.md §0).
  *
  * Regression coverage for the reviewed fixes. Some tests extract functions
@@ -93,7 +94,7 @@ describe('Module 3 review — regression probes', () => {
     test('enrichment preserves growth-owned personality but still allows canon updates', async () => {
         let forwarded;
         const c = { hasValidSettings: () => true, loadEntryContent: async () => 'Existing dossier',
-            stripRelationshipBlock: x => x, getRecentMessages: () => 'Recent scene',
+            stripRelationshipBlock: x => x, getRecentMessageLines: () => ['Recent scene'], createKnowledgeWindow,
             getWorldStateFactual: () => '', getLatestChronicleEntry: () => '',
             DOSSIER_ENRICH_PROMPT: '', ktFetchFromApi: async () => '{}', normaliseOutput: x => x,
             parseJsonLenient: () => ({ fields: { canon_lock: 'Replaced canon', personality: 'Replaced profile' } }),

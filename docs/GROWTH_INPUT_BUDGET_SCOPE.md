@@ -10,7 +10,8 @@ and `test/auto_consolidation.test.js`. Live-backend estimate/usage QA remains
 pending. Part B includes the evidence view and Phase 3 batching/window
 fitting; automated batching coverage is in `test/growth_batch_budget.test.js`.
 Live-backend Part B QA remains pending. Part D (§12), fitted message windows
-for the other Knowledge calls, came out of that QA and needs sign-off.
+for the other Knowledge calls, is implemented 2026-12-05; live-backend QA
+remains pending (§12.7).
 **Date:** 2026-12-04
 **Source:** host testing with a local model that has a 32k context window:
 Generate Profile sent about 80k tokens. Reviewing that led to a second gap:
@@ -836,7 +837,8 @@ NOTE: Bug found. runNpcEnrich was rejected for being over the context capacity A
 
 ## 12. Addendum — Part D: fitted message windows for the other Knowledge calls
 
-**Status:** scoped 2026-12-04 from Part B host QA; needs sign-off.
+**Status:** implemented 2026-12-05 using the §12.8 decisions; live-backend
+acceptance checks remain pending (§12.7).
 **Reopens:** the §8 exclusion "Budgeted inputs for non-Growth Knowledge
 calls", for the calls that read a message window. The cleanup reviews stay
 guard-only.
@@ -1045,3 +1047,23 @@ Host QA, on the 32k model with `contextLimit` set:
 
 Phase 3b: after the Part B retry fix, before Phase 5 host QA closes.
 Independent of Part C.
+
+### Phase 3b implementation notes (2026-12-05)
+
+- The neutral fitter and optional-context drop now live in
+  `knowledge/input_budget.js`; Growth's original names remain aliases.
+- Scan, State update, Update, Enrich, Field refresh, and Relationship extract
+  fit whole recent messages, retaining the newest. Optional chronicle yields
+  before world state; mandatory entry/roster/projection/refresh data stays.
+- Every response-shape retry refits the full prompt including its actual
+  reminder, never above the preceding window. Manual minimum is 10 slots;
+  auto minimum is max(10, twice cadence), capped by available/requested slots.
+- Results and API diagnostics include requested/used counts and dropped
+  context. Manual status lines (including no-change results) and staging
+  details state reductions. Auto guard refusals toast once per type/chat;
+  success rearms that notice. Every refusal still records local diagnostics.
+- Enrich now describes the entry and messages provided, not full history.
+  Cleanup reviews and the name-detection-only auto-update window are unchanged.
+- Automated coverage: `test/knowledge_window_budget.test.js`, plus updated
+  guard and isolated UI/ownership regression fixtures. Host QA on the 32k
+  backend is still required; automated fitting does not validate model quality.

@@ -40,7 +40,7 @@ import { validateHistoryRecords } from '../schema/secondary.js';
 // Part 7 diagnostics wiring: direct import (not the barrel) so the REAL
 // schema-event surface is used even under the test barrel→stub alias.
 import { recordSchemaEvent, schemaEventForSeverity } from '../core/schema_status.js';
-import { measureKnowledgeInput, assertKnowledgeInputBudget, addKnowledgeOverflowHint } from './input_budget.js';
+import { measureKnowledgeInput, assertKnowledgeInputBudget, addKnowledgeOverflowHint, createKnowledgeWindow } from './input_budget.js';
 import { captureScope, scopeStillCurrent } from '../core/scope.js';
 
 // ─── World-info import (side-effect) ────────────────────────────────────────
@@ -355,30 +355,27 @@ export function getHistory(uid, lorebook = getLorebookName()) {
 // ─── Message helpers ─────────────────────────────────────────────────────────
 
 export function getRecentMessages(count = 50) {
+    const lines = getRecentMessageLines(count).filter(Boolean);
+    return lines.length ? lines.join('\n') : null;
+}
+
+// Empty/system slots retain the original window's slot-based cadence minimum.
+export function getRecentMessageLines(count = 50) {
     const chat = getChat();
-    if (!chat || !chat.length) return null;
     const end = getStableHistoryEnd(chat);
-    const slice = chat.slice(Math.max(0, end - count), end);
-    const filtered = slice.filter(m => m.mes && !m.is_system);
-    if (!filtered.length) return null;
-    // Strip non-narrative blocks (preset trackers, old chatter, time tags)
-    // so tracker secrets don't launder into knowledge scan context.
-    // Off-Screen Events blocks are stripped TOO (preserveOffScreen:false):
-    // the Knowledge prompts carry no actor/witness partition rules for that
-    // sealed log, so an unwitnessed off-screen event mentioning a tracked
-    // NPC must never be recorded as knowledge that NPC learned.
-    return filtered.map(m => {
+    return (chat || []).slice(Math.max(0, end - count), end).map(m => {
+        if (!m.mes || m.is_system) return '';
         const name = m.is_user ? (m.name || 'User') : (m.name || 'Assistant');
         return `${name}: ${stripNonNarrative(m.mes, { preserveOffScreen: false })}`;
-    }).join('\n');
+    });
 }
 
 // ─── API fetch (delegates to shared core) ────────────────────────────────────
 
-export async function ktFetchFromApi(systemPrompt, userContent, { retries = 1, trigger = null, signal = null } = {}) {
+export async function ktFetchFromApi(systemPrompt, userContent, { retries = 1, trigger = null, signal = null, windowFit = null } = {}) {
     const scope = captureScope();
     const settings = getSettings();
-    const requestDiagnostics = await measureKnowledgeInput(systemPrompt, userContent, settings, estimateTokens);
+    const requestDiagnostics = { ...await measureKnowledgeInput(systemPrompt, userContent, settings, estimateTokens), ...(windowFit || {}) };
     // Counting precedes coordinator registration, so a chat switch cannot yet
     // cancel a queued job. Guard preparation even without a caller signal.
     if (signal?.aborted || !scopeStillCurrent(scope).ok) {
@@ -1558,10 +1555,11 @@ export async function runScan({ trigger = null } = {}) {
     const dossierMode = settings.dossierMode === true;
     const registry = getRegistry();
     const knownNames = Object.keys(registry).filter(name => registry[name].uid !== null && registry[name].uid !== undefined);
-    const recentMessages = getRecentMessages();
+    const messageLines = getRecentMessageLines();
     const worldState = getWorldStateFactual();
     const chronicle = getLatestChronicleEntry();
-    if (!recentMessages) throw new Error('No recent messages to scan.');
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages to scan.');
+    const window = createKnowledgeWindow(messageLines, { worldState, chronicle }, { trigger, cadence: getSettings().npcAutoScanEveryN });
 
     // Include bounded existing major entries: dossier scans can fill missing
     // fields. Compact scans only see an entry whose Personality/Voice lines
@@ -1600,7 +1598,7 @@ export async function runScan({ trigger = null } = {}) {
         ? getUserNames({ lower: false })
         : getPlayerNames({ lower: false, includeFirstChat: true });
     const playerSection = playerNames.size > 0 ? `<player_names_exclude>\n${[...playerNames].map(n => `- ${n}`).join('\n')}\n</player_names_exclude>` : '';
-    const userContent = [knownSection, '', playerSection, '', worldState ? `<world_state>\n${worldState}\n</world_state>` : '', '', chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '', '', '<recent_messages>', recentMessages, '</recent_messages>', '', '='.repeat(60), `Scan for NPCs. ${SCAN_RESPONSE.reminder}`].filter(s => s !== null && s !== '').join('\n');
+    const buildContent = (recentMessages, context) => [knownSection, '', playerSection, '', context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '', '', context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '', '', '<recent_messages>', recentMessages, '</recent_messages>', '', '='.repeat(60), `Scan for NPCs. ${SCAN_RESPONSE.reminder}`].filter(s => s !== null && s !== '').join('\n');
     // The cast rule is composed into the SYSTEM prompt rather than added as a
     // user-turn note — the rule it replaces is categorical, and a contradicting
     // note in the user turn loses to it. See buildScanSystemPrompt.
@@ -1614,10 +1612,11 @@ export async function runScan({ trigger = null } = {}) {
     let lastErr = null;
     let lastPreview = '';
     for (let attempt = 1; attempt <= 2; attempt++) {
-        const content = attempt === 1
-            ? userContent
-            : `${userContent}\n\n${buildRetryReminder(retryReasonFor(lastErr), SCAN_RESPONSE)}`;
-        const raw = await ktFetchFromApi(systemPrompt, content, { trigger });
+        const content = await window.fit(systemPrompt, (messages, context) => {
+            const base = buildContent(messages, context);
+            return attempt === 1 ? base : `${base}\n\n${buildRetryReminder(retryReasonFor(lastErr), SCAN_RESPONSE)}`;
+        });
+        const raw = await ktFetchFromApi(systemPrompt, content, { trigger, windowFit: window.metadata() });
         const cleaned = normaliseOutput(raw);
         try {
             const result = parseJsonLenient(cleaned);
@@ -1626,7 +1625,7 @@ export async function runScan({ trigger = null } = {}) {
             const playerSet = new Set([...playerNames].map(n => n.toLowerCase()));
             const notPlayer = (entry) => entry && entry.name && !playerSet.has(String(entry.name).toLowerCase());
             return {
-                dossierMode,
+                ...window.metadata(), dossierMode,
                 new_minor: Array.isArray(result.new_minor) ? result.new_minor.filter(notPlayer) : [],
                 new_major: Array.isArray(result.new_major) ? result.new_major.filter(notPlayer) : [],
                 update_minor: Array.isArray(result.update_minor) ? result.update_minor.filter(notPlayer) : [],
@@ -1649,17 +1648,18 @@ export async function runStateUpdate(name, uid, { trigger = null } = {}) {
     const loaded = await loadStateTrackerEntry(uid);
     if (!loaded) throw new Error(`Could not load state entry for "${name}".`);
     if (!loaded.comment.startsWith(TRACKER_SENTINEL)) throw new Error(`UID ${uid} missing sentinel.`);
-    const recentMessages = getRecentMessages();
-    if (!recentMessages) throw new Error('No recent messages.');
+    const messageLines = getRecentMessageLines();
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages.');
+    const window = createKnowledgeWindow(messageLines, {}, { trigger, cadence: getSettings().autoTriggerEveryN });
     let lastError = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
-        const userContent = attempt === 1
+        const userContent = await window.fit(STATE_UPDATE_PROMPT, (recentMessages) => attempt === 1
             ? [`<entity>${name}</entity>`, '', '<current_entry>', loaded.content, '</current_entry>', '', '<recent_messages>', recentMessages, '</recent_messages>', '', 'Output the updated entry.'].join('\n')
-            : [`<entity>${name}</entity>`, '', '<current_entry>', loaded.content, '</current_entry>', '', '<recent_messages>', recentMessages, '</recent_messages>', '', `<previous_attempt_rejected>Reason: ${lastError}</previous_attempt_rejected>`, '', 'Try again. Output ONLY the updated entry.'].join('\n');
-        const raw = await ktFetchFromApi(STATE_UPDATE_PROMPT, userContent, { trigger });
+            : [`<entity>${name}</entity>`, '', '<current_entry>', loaded.content, '</current_entry>', '', '<recent_messages>', recentMessages, '</recent_messages>', '', `<previous_attempt_rejected>Reason: ${lastError}</previous_attempt_rejected>`, '', 'Try again. Output ONLY the updated entry.'].join('\n'));
+        const raw = await ktFetchFromApi(STATE_UPDATE_PROMPT, userContent, { trigger, windowFit: window.metadata() });
         const cleaned = normaliseOutput(raw);
         const validation = validateStateOutput(loaded.content, cleaned);
-        if (validation.ok) return { currentContent: loaded.content, merged: cleaned, unchanged: cleaned.trim() === loaded.content.trim(), attempts: attempt };
+        if (validation.ok) return { ...window.metadata(), currentContent: loaded.content, merged: cleaned, unchanged: cleaned.trim() === loaded.content.trim(), attempts: attempt };
         lastError = validation.reason;
     }
     throw new Error(`Output validation failed: ${lastError}`);
@@ -1672,10 +1672,11 @@ export async function runNpcUpdate(name, uid) {
     const rawContent = await loadEntryContent(uid, name);
     if (!rawContent) throw new Error(`Could not load entry for "${name}".`);
     const currentContent = stripRelationshipBlock(rawContent);
-    const recentMessages = getRecentMessages();
+    const messageLines = getRecentMessageLines();
     const worldState = getWorldStateFactual();
-    if (!recentMessages) throw new Error('No recent messages.');
-    const userContent = [`<entity>${name}</entity>`, `<current_entry>\n${currentContent}\n</current_entry>`, '', worldState ? `<world_state>\n${worldState}\n</world_state>` : '', '', '<recent_messages>', recentMessages, '</recent_messages>', '', '='.repeat(60), `Identify new info about ${name}. ${NPC_UPDATE_RESPONSE.reminder}`].filter(Boolean).join('\n');
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages.');
+    const window = createKnowledgeWindow(messageLines, { worldState }, {});
+    const buildContent = (recentMessages, context) => [`<entity>${name}</entity>`, `<current_entry>\n${currentContent}\n</current_entry>`, '', context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '', '', '<recent_messages>', recentMessages, '</recent_messages>', '', '='.repeat(60), `Identify new info about ${name}. ${NPC_UPDATE_RESPONSE.reminder}`].filter(Boolean).join('\n');
     // Use the dossier update prompt when the existing entry is a dossier, or
     // when dossier mode is enabled in settings (so new fields get captured).
     const settings = getSettings();
@@ -1691,10 +1692,11 @@ export async function runNpcUpdate(name, uid) {
     for (let attempt = 1; attempt <= 2; attempt++) {
         let raw, cleaned, result;
         try {
-            const fetchContent = attempt === 1
-                ? userContent
-                : `${userContent}\n\n${buildRetryReminder(retryReasonFor(lastError), NPC_UPDATE_RESPONSE)}`;
-            raw = await ktFetchFromApi(systemPrompt, fetchContent);
+            const fetchContent = await window.fit(systemPrompt, (messages, context) => {
+                const base = buildContent(messages, context);
+                return attempt === 1 ? base : `${base}\n\n${buildRetryReminder(retryReasonFor(lastError), NPC_UPDATE_RESPONSE)}`;
+            });
+            raw = await ktFetchFromApi(systemPrompt, fetchContent, { windowFit: window.metadata() });
             cleaned = normaliseOutput(raw);
             result = parseJsonLenient(cleaned);
             assertResponseShape(result, NPC_UPDATE_RESPONSE, { op: 'npc_update', attempt });
@@ -1746,6 +1748,7 @@ export async function runNpcUpdate(name, uid) {
             ? buildUpdatedDossierContent(currentContent, safeFields, safeKnowledge)
             : buildUpdatedMajorContent(currentContent, safeFields, safeKnowledge);
         return {
+            ...window.metadata(),
             currentContent, merged, fields: safeFields, newKnowledge: safeKnowledge, dossierMode: useDossier,
             ...(contractRejections.length > 0 ? { contractRejections } : {}),
         };
@@ -1756,7 +1759,7 @@ export async function runNpcUpdate(name, uid) {
 
 /**
  * Enrich a single NPC's entry to a complete dossier. Loads the existing entry,
- * sends it with full chat history to DOSSIER_ENRICH_PROMPT, and produces a
+ * sends it with a fitted recent-message window to DOSSIER_ENRICH_PROMPT, and produces a
  * staging item with the fully-filled dossier content.
  *
  * Unlike runNpcUpdate (which only captures *changes*), this function asks the
@@ -1772,17 +1775,18 @@ export async function runNpcEnrich(name, uid) {
     const rawContent = await loadEntryContent(uid, name);
     if (!rawContent) throw new Error(`Could not load entry for "${name}".`);
     const currentContent = stripRelationshipBlock(rawContent);
-    const recentMessages = getRecentMessages(50);
+    const messageLines = getRecentMessageLines(50);
     const worldState = getWorldStateFactual();
     const chronicle = getLatestChronicleEntry();
-    if (!recentMessages) throw new Error('No recent messages.');
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages.');
+    const window = createKnowledgeWindow(messageLines, { worldState, chronicle }, {});
 
-    const userContent = [
+    const buildContent = (recentMessages, context) => [
         `<entity>${name}</entity>`,
         `<current_entry>\n${currentContent}\n</current_entry>`,
         '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
-        chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
+        context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '',
         '',
         '<recent_messages>',
         recentMessages,
@@ -1800,10 +1804,11 @@ export async function runNpcEnrich(name, uid) {
     for (let attempt = 1; attempt <= 2; attempt++) {
         let raw, cleaned, result;
         try {
-            const fetchContent = attempt === 1
-                ? userContent
-                : `${userContent}\n\n${buildRetryReminder(retryReasonFor(lastError), DOSSIER_ENRICH_RESPONSE)}`;
-            raw = await ktFetchFromApi(DOSSIER_ENRICH_PROMPT, fetchContent);
+            const fetchContent = await window.fit(DOSSIER_ENRICH_PROMPT, (messages, context) => {
+                const base = buildContent(messages, context);
+                return attempt === 1 ? base : `${base}\n\n${buildRetryReminder(retryReasonFor(lastError), DOSSIER_ENRICH_RESPONSE)}`;
+            });
+            raw = await ktFetchFromApi(DOSSIER_ENRICH_PROMPT, fetchContent, { windowFit: window.metadata() });
             cleaned = normaliseOutput(raw);
             result = parseJsonLenient(cleaned);
             assertResponseShape(result, DOSSIER_ENRICH_RESPONSE, { op: 'npc_enrich', attempt });
@@ -1839,6 +1844,7 @@ export async function runNpcEnrich(name, uid) {
         }
         const merged = buildUpdatedDossierContent(currentContent, safeFields, safeKnowledge);
         return {
+            ...window.metadata(),
             currentContent,
             merged,
             fields: safeFields,
@@ -1930,19 +1936,20 @@ export async function runDossierFieldRefresh(name, uid, fieldKeys) {
     if (requested.length === 0) {
         throw new Error('No refreshable dossier fields selected (canon lock is manual-only; personality belongs to 🌱 Growth when a profile exists).');
     }
-    const recentMessages = getRecentMessages();
+    const messageLines = getRecentMessageLines();
     const worldState = getWorldStateFactual();
-    if (!recentMessages) throw new Error('No recent messages.');
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages.');
+    const window = createKnowledgeWindow(messageLines, { worldState }, {});
     // Show the model the exact text it is re-deriving — null marks fields the
     // entry doesn't carry yet (the refresh may fill them).
     const currentValues = extractDossierFieldValues(currentContent);
     const refreshBlock = {};
     for (const key of requested) refreshBlock[key] = currentValues[key] ?? null;
-    const userContent = [
+    const buildContent = (recentMessages, context) => [
         `<entity>${name}</entity>`,
         `<current_entry>\n${currentContent}\n</current_entry>`,
         '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
         '',
         '<recent_messages>',
         recentMessages,
@@ -1965,10 +1972,11 @@ export async function runDossierFieldRefresh(name, uid, fieldKeys) {
     for (let attempt = 1; attempt <= 2; attempt++) {
         let raw, cleaned, result;
         try {
-            const fetchContent = attempt === 1
-                ? userContent
-                : `${userContent}\n\n${buildRetryReminder(retryReasonFor(lastError), DOSSIER_FIELD_REFRESH_RESPONSE)}`;
-            raw = await ktFetchFromApi(DOSSIER_FIELD_REFRESH_PROMPT, fetchContent);
+            const fetchContent = await window.fit(DOSSIER_FIELD_REFRESH_PROMPT, (messages, context) => {
+                const base = buildContent(messages, context);
+                return attempt === 1 ? base : `${base}\n\n${buildRetryReminder(retryReasonFor(lastError), DOSSIER_FIELD_REFRESH_RESPONSE)}`;
+            });
+            raw = await ktFetchFromApi(DOSSIER_FIELD_REFRESH_PROMPT, fetchContent, { windowFit: window.metadata() });
             cleaned = normaliseOutput(raw);
             result = wrapFlatFieldsAnswer(parseJsonLenient(cleaned), requested, { op: 'dossier_field_refresh' });
             assertResponseShape(result, DOSSIER_FIELD_REFRESH_RESPONSE, { op: 'dossier_field_refresh', attempt });
@@ -2013,6 +2021,7 @@ export async function runDossierFieldRefresh(name, uid, fieldKeys) {
         }
         const merged = buildUpdatedDossierContent(currentContent, fields, []);
         return {
+            ...window.metadata(),
             currentContent, merged, fields, requestedFields: requested, skippedFields: skipped, dossierMode: true,
             ...(contractRejections.length > 0 ? { contractRejections } : {}),
         };

@@ -1,3 +1,4 @@
+import { knowledgeWindowNotice } from '../knowledge/input_budget.js';
 /** @vitest-environment jsdom */
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -29,7 +30,7 @@ describe('Knowledge contract UI', () => {
         modal.querySelector('.kt-dfr-run').addEventListener = (_event, fn) => { handler = fn; };
         const rejections = rejected.map(field => ({ ...rejection, field }));
         const c = {
-            acceptedRefreshFields, contractRejectionSummary, FIELD_CONTRACT_BY_KEY,
+            acceptedRefreshFields, contractRejectionSummary, FIELD_CONTRACT_BY_KEY, knowledgeWindowNotice,
             extractDossierFieldValues: () => ({}),
             ktSetStatus: vi.fn(), recordDossierFieldRefresh: vi.fn(),
             setControlBusy: vi.fn(), addNotificationEntry: vi.fn(), renderNpcsSubTab: vi.fn(),
@@ -64,10 +65,11 @@ describe('Knowledge contract UI', () => {
     test('staged rejection reasons remain visible and HTML-escaped', () => {
         const c = { GROWTH_ITEM_TYPE: 'growth-dossier', escapeHtml: text => String(text).replaceAll('<', '&lt;').replaceAll('>', '&gt;') };
         loadFunction('function renderDetailForItem(', 'function wireStagingEvents(', c);
-        const html = c.renderDetailForItem({ name: 'Mara', proposedContent: 'safe', contractRejections: [{ field: '<role>', reason: '<script>bad</script>' }] });
+        const html = c.renderDetailForItem({ name: 'Mara', proposedContent: 'safe', inputFitNotice: '22 of 50 messages used; <chronicle> left out', contractRejections: [{ field: '<role>', reason: '<script>bad</script>' }] });
         expect(html).toContain('Rejected model values');
         expect(html).toContain('&lt;role&gt;');
         expect(html).not.toContain('<script>');
+        expect(html).toContain('22 of 50 messages used; &lt;chronicle&gt; left out');
     });
 
     test('over-scan-limit refresh keeps the line and explains why it was not re-verified', async () => {
@@ -77,7 +79,7 @@ describe('Knowledge contract UI', () => {
         modal.querySelector('.kt-dfr-run').addEventListener = (_event, fn) => { handler = fn; };
         const currentContent = `Personality: ${'x'.repeat(1400)}`;
         const c = {
-            acceptedRefreshFields, contractRejectionSummary, FIELD_CONTRACT_BY_KEY,
+            acceptedRefreshFields, contractRejectionSummary, FIELD_CONTRACT_BY_KEY, knowledgeWindowNotice,
             extractDossierFieldValues: () => ({ personality: 'x'.repeat(1400) }),
             ktSetStatus: vi.fn(), recordDossierFieldRefresh: vi.fn(), setControlBusy: vi.fn(),
             isCancellation: () => false, console,

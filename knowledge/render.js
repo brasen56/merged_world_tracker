@@ -1,3 +1,4 @@
+import { knowledgeWindowNotice } from './input_budget.js';
 /**
  * knowledge/render.js — All UI rendering and DOM event wiring for the
  * Knowledge tab (NPC lists, staging, state trackers, relationships,
@@ -443,7 +444,7 @@ export function renderNpcsSubTab() {
             // Enrich non-edited update proposals; edited ones keep their text.
             await Promise.all(added.filter(it => it.action === 'update' && !it.edited).map(it => enrichStagingItem(it)));
             added.forEach(item => addNotificationEntry(item));
-            setContractStatus(`Scan complete — ${added.length} proposal(s).`, scanContractRejections(newItems, added));
+            setContractStatus(`Scan complete — ${added.length} proposal(s).${knowledgeWindowNotice(result)}`, scanContractRejections(newItems, added));
             notify('Knowledge Tracker', `Scan found ${added.length} proposal(s).`, added.length ? 'info' : 'success');
         } catch (err) {
             // Coordinator cancellation (TODO §1): an intentional stop (chat
@@ -601,6 +602,7 @@ function renderDetailForItem(item) {
     // so heading navigation lands on the detail pane too.
     return `<div class="kt-detail-inner">
         <h4 class="kt-detail-name">${escapeHtml(item.name)}</h4>
+        ${item.inputFitNotice ? `<p class="kt-input-fit">${escapeHtml(item.inputFitNotice)}</p>` : ''}
         ${item.staleWarning ? `<div class="kt-detail-section" role="status">${escapeHtml(item.staleWarning)}</div>` : ''}
         ${item.contractRejections?.length ? `<div class="kt-detail-section kt-contract-rejections"><div class="kt-detail-label">Rejected model values (not applied or re-verified)</div><ul>${item.contractRejections.map(r => `<li>${escapeHtml(r.field)}: ${escapeHtml(r.reason)}</li>`).join('')}</ul></div>` : ''}
         ${item.existingContent ? `<div class="kt-detail-section"><div class="kt-detail-label">Current</div><pre class="kt-detail-current">${escapeHtml(item.existingContent)}</pre></div>` : ''}
@@ -837,7 +839,7 @@ function wireNpcListEvents(el, _type) {
                 setControlBusy(btn, true); btn.textContent = '⏳…';
                 const result = await runNpcUpdate(name, reg.uid);
                 const hasChanges = Object.values(result.fields).some(v => v !== null) || result.newKnowledge.length > 0;
-                if (!hasChanges) { setContractStatus(`No new info for "${name}".`, result.contractRejections, 'info'); return; }
+                if (!hasChanges) { setContractStatus(`No new info for "${name}".${knowledgeWindowNotice(result)}`, result.contractRejections, 'info'); return; }
                 // runNpcUpdate already computed the major/dossier merge (result.merged)
                 // and flagged result.dossierMode. Minor entries need their own merge.
                 const useDossier = result.dossierMode === true;
@@ -845,6 +847,7 @@ function wireNpcListEvents(el, _type) {
                     ? buildUpdatedMinorContent(result.currentContent, result.fields || {})
                     : result.merged;
                 state.stagingItems.push({
+                    inputFitNotice: knowledgeWindowNotice(result),
                     id: `npc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, type: npcType, action: 'update', name, data: {},
                     proposedContent: mergedContent, existingContent: result.currentContent,
                     mergedContent, keywords: reg.keywords || [name], uid: reg.uid,
@@ -857,7 +860,7 @@ function wireNpcListEvents(el, _type) {
                 state.activeSubTab = 'staging';
                 addNotificationEntry(stagedItem);
                 renderNpcsSubTab();
-                setContractStatus(`Update for "${name}" staged.`, result.contractRejections);
+                setContractStatus(`Update for "${name}" staged.${knowledgeWindowNotice(result)}`, result.contractRejections);
             } catch (err) {
                 // Coordinator cancellation (TODO §1): quiet discard — the
                 // finally restores the button, no failure status.
@@ -872,8 +875,8 @@ function wireNpcListEvents(el, _type) {
     });
 
     // ── Enrich (Dossier) handler ──
-    // Fills in ALL missing dossier fields for a major NPC by drawing on full
-    // chat history + the existing entry content. This is the primary way to
+    // Fills in ALL missing dossier fields for a major NPC by drawing on the provided
+    // recent messages + the existing entry content. This is the primary way to
     // upgrade a compact-format entry to a full dossier.
     el.querySelectorAll('.kt-npc-enrich').forEach(btn => {
         btn.addEventListener('click', async () => {
@@ -884,6 +887,7 @@ function wireNpcListEvents(el, _type) {
                 setControlBusy(btn, true); btn.textContent = '⏳…';
                 const result = await runNpcEnrich(name, reg.uid);
                 state.stagingItems.push({
+                    inputFitNotice: knowledgeWindowNotice(result),
                     id: `enrich-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                     type: 'major', action: 'update', name, data: {},
                     proposedContent: result.merged,
@@ -901,7 +905,7 @@ function wireNpcListEvents(el, _type) {
                 state.activeSubTab = 'staging';
                 addNotificationEntry(stagedItem);
                 renderNpcsSubTab();
-                setContractStatus(`Dossier enrichment for "${name}" staged for review.`, result.contractRejections);
+                setContractStatus(`Dossier enrichment for "${name}" staged for review.${knowledgeWindowNotice(result)}`, result.contractRejections);
             } catch (err) {
                 // Coordinator cancellation (TODO §1): quiet discard — the
                 // finally restores the button, no failure status.
@@ -1143,8 +1147,9 @@ function wireStateTrackerEvents(el) {
             try {
                 setControlBusy(btn, true); btn.textContent = '⏳…';
                 const result = await runStateUpdate(name, info.uid);
-                if (result.unchanged) { bumpStateTrackerTimestamp(name); renderNpcsSubTab(); ktSetStatus(`No change for "${name}".`, 'info'); return; }
+                if (result.unchanged) { bumpStateTrackerTimestamp(name); renderNpcsSubTab(); ktSetStatus(`No change for "${name}".${knowledgeWindowNotice(result)}`, 'info'); return; }
                 const stagingItem = {
+                    inputFitNotice: knowledgeWindowNotice(result),
                     id: `state-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, type: 'state', action: 'update', name, data: {},
                     proposedContent: result.merged, existingContent: result.currentContent,
                     mergedContent: result.merged, keywords: [name], uid: info.uid,
@@ -1177,7 +1182,7 @@ function wireStateTrackerEvents(el) {
                 state.activeSubTab = 'staging';
                 addNotificationEntry(stagingItem);
                 renderNpcsSubTab();
-                ktSetStatus(`State update for "${name}" staged.`, 'success');
+                ktSetStatus(`State update for "${name}" staged.${knowledgeWindowNotice(result)}`, 'success');
             } catch (err) {
                 // Coordinator cancellation (TODO §1): quiet discard — the
                 // finally restores the button, no failure status.
@@ -2639,11 +2644,12 @@ function wireDossierFieldRefreshModal(modal, name, reg, rows, cleanup) {
             if (!hasChanges) {
                 const verified = acceptedRefreshFields(result.requestedFields, result.contractRejections);
                 try { if (verified.length) recordDossierFieldRefresh(name, verified); } catch { /* bookkeeping */ }
-                setContractStatus(`No new info for the selected fields of "${name}" — ${verified.length ? `${verified.length} field(s) marked re-verified` : 'no fields marked re-verified'}.${scanLimitNote}`, result.contractRejections, 'info');
+                setContractStatus(`No new info for the selected fields of "${name}" — ${verified.length ? `${verified.length} field(s) marked re-verified` : 'no fields marked re-verified'}.${scanLimitNote}${knowledgeWindowNotice(result)}`, result.contractRejections, 'info');
                 cleanup();
                 return;
             }
             state.stagingItems.push({
+                inputFitNotice: knowledgeWindowNotice(result),
                 id: `dossier-fields-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                 type: 'major', action: 'update', name, data: {},
                 proposedContent: result.merged,
@@ -2662,9 +2668,9 @@ function wireDossierFieldRefreshModal(modal, name, reg, rows, cleanup) {
             addNotificationEntry(stagedItem);
             renderNpcsSubTab();
             if (result.skippedFields.length > 0) {
-                setContractStatus(`Field refresh for "${name}" staged (${result.skippedFields.length} field(s) skipped as locked).${scanLimitNote}`, result.contractRejections, 'info');
+                setContractStatus(`Field refresh for "${name}" staged (${result.skippedFields.length} field(s) skipped as locked).${scanLimitNote}${knowledgeWindowNotice(result)}`, result.contractRejections, 'info');
             } else {
-                setContractStatus(`Field refresh for "${name}" staged for review.${scanLimitNote}`, result.contractRejections);
+                setContractStatus(`Field refresh for "${name}" staged for review.${scanLimitNote}${knowledgeWindowNotice(result)}`, result.contractRejections);
             }
             cleanup();
         } catch (err) {

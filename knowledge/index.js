@@ -1,3 +1,5 @@
+import { clearAutoBudgetRefusal, notifyAutoBudgetRefusal } from './auto_budget_notice.js';
+import { knowledgeWindowNotice } from './input_budget.js';
 /**
  * knowledge/index.js — Public API barrel for the Knowledge module.
  *
@@ -403,9 +405,11 @@ export function onMessageReceived({ countMessage = true } = {}) {
                         // Coordinator classification (TODO §1): the counter-
                         // driven auto-update is background work.
                         const result = await runStateUpdate(name, info.uid, { trigger: 'auto' });
+                        clearAutoBudgetRefusal('state update', scopeBefore);
                         if (result.unchanged) { bumpStateTrackerTimestamp(name); continue; }
                         const stagingItem = {
                             id: `auto-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, type: 'state', action: 'update', name, data: {},
+                            inputFitNotice: knowledgeWindowNotice(result),
                             proposedContent: result.merged, existingContent: result.currentContent,
                             mergedContent: result.merged, keywords: [name], uid: info.uid,
                         };
@@ -446,6 +450,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                             console.log(`[MWT:Knowledge] Auto-update "${name}" cancelled (coordinator) — discarded.`);
                             return;
                         }
+                        notifyAutoBudgetRefusal('state update', err, scopeBefore);
                         console.warn(`[MWT:Knowledge] Auto-update "${name}" failed:`, err.message);
                     }
                 }
@@ -464,6 +469,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                     // manual foreground call the user-generation policy cannot
                     // hold.
                     const result = await runScan({ trigger: 'auto' });
+                    clearAutoBudgetRefusal('scan', scopeBefore);
                     // Re-check chat identity after the long API await. A chat
                     // switch mid-scan means these results belong to the old
                     // chat and must not be written into the new chat's staging
@@ -502,6 +508,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                         console.log('[MWT:Knowledge] Auto-scan cancelled (coordinator) — discarded.');
                         return;
                     }
+                    notifyAutoBudgetRefusal('scan', err, scopeBefore);
                     console.warn('[MWT:Knowledge] Auto-scan failed:', err.message);
                 }
             }
@@ -518,6 +525,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                     // auto-scan above — the cadence-driven extract is
                     // background work.
                     const extract = await runRelationshipExtract({ trigger: 'auto' });
+                    clearAutoBudgetRefusal('relationship extract', scopeBefore);
                     // Re-check scope after the API round-trip.
                     if (!assertSameScope(scopeBefore).ok) {
                         console.log('[MWT:Knowledge] Relationship extract discarded — chat changed during API call.');
@@ -574,7 +582,9 @@ export function onMessageReceived({ countMessage = true } = {}) {
                     }
                     console.warn('[MWT:Knowledge] Relationship extract failed:', err.message);
                     const { notify } = await import('../core/index.js');
-                    notify('Knowledge Tracker', `🔗 Relationship logging failed: ${err.message}`, 'error');
+                    if (!notifyAutoBudgetRefusal('relationship extract', err, scopeBefore)) {
+                        notify('Knowledge Tracker', `🔗 Relationship logging failed: ${err.message}`, 'error');
+                    }
                 }
             }
         } finally { state.isRunning = false; document.dispatchEvent(new CustomEvent('mwt:busy-changed')); }

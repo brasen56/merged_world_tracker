@@ -214,7 +214,7 @@ describe('Callers react to the guard', () => {
         core.setFakeApi(fetchFn);
         const error = await call().catch(e => e);
         // Not "did not return the expected JSON after 2 attempts".
-        expect(error.message).toMatch(/^This request is about [\d,]+ tokens.*Nothing was sent\.$/);
+        expect(error.message).toMatch(/^This request is about [\d,]+ tokens.*Nothing was sent\. Even the minimum window.*Max Tokens\)\.$/);
         expect(error).toMatchObject({ _isInputBudgetError: true, _noRetry: true, contextLimit: 300 });
         expect(getApiCalls().filter(c => c.errorClass === '_isInputBudgetError')).toHaveLength(1);
         expect(fetchFn).not.toHaveBeenCalled();

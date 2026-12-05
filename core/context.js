@@ -95,7 +95,13 @@ export function getStableHistoryEnd(chat = getChat()) {
  *   partition rules for that block (Knowledge) must pass false.
  * @returns {string} newline-separated "Name: text" lines, oldest-first
  */
-export function getRecentMessages({
+export function getRecentMessages(options = {}) {
+    return getRecentMessageLines(options).join('\n');
+}
+
+/** List form preserves whole multiline messages; preserveSlots retains empty
+ * slots for cadence-aware fitting without changing the legacy string form. */
+export function getRecentMessageLines({
     maxMessages = 50,
     maxChars = 500000,
     filterSystem = false,
@@ -104,6 +110,7 @@ export function getRecentMessages({
     preserveOffScreen = true,
     excludeLast = 0,
     stableHistory = false,
+    preserveSlots = false,
 } = {}) {
     const chat = getChat();
     // Skip the trailing messages that may still be in flight (swiped, edited,
@@ -122,13 +129,16 @@ export function getRecentMessages({
         const name = msg?.name || (msg?.is_user ? 'User' : 'Assistant');
         let text = String(msg?.mes || '').trim();
         if (strip) text = stripNonNarrative(text, { preserveOffScreen, stripAffordances });
-        if (!text) continue;
+        if (!text) {
+            if (preserveSlots) lines.push('');
+            continue;
+        }
         const line = `${name}: ${text}`;
         if (total + line.length > maxChars) break;
         lines.push(line);
         total += line.length + 1;
     }
-    return lines.reverse().join('\n');
+    return lines.reverse();
 }
 
 /**

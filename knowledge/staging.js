@@ -1,3 +1,4 @@
+import { knowledgeWindowNotice } from './input_budget.js';
 /**
  * knowledge/staging.js — Staging item construction, import/export, and
  * lorebook auto-discovery.
@@ -289,6 +290,7 @@ export function buildStagingItems(scanResult) {
         notes.push(`Field contract: ${flat.length} invalid model value(s) dropped whole — ${examples}${flat.length > 3 ? `; +${flat.length - 3} more` : ''}.`);
     }
     if (notes.length > 0) ktSetStatus(notes.join(' '), 'info');
+    for (const item of items) item.inputFitNotice = knowledgeWindowNotice(scanResult);
     return items;
 }
 
