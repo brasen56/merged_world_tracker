@@ -40,7 +40,6 @@ import { validateHistoryRecords } from '../schema/secondary.js';
 // Part 7 diagnostics wiring: direct import (not the barrel) so the REAL
 // schema-event surface is used even under the test barrel→stub alias.
 import { recordSchemaEvent, schemaEventForSeverity } from '../core/schema_status.js';
-import { recordApiCall } from '../core/diagnostics.js';
 import { measureKnowledgeInput, assertKnowledgeInputBudget, addKnowledgeOverflowHint } from './input_budget.js';
 import { captureScope, scopeStillCurrent } from '../core/scope.js';
 
@@ -387,17 +386,7 @@ export async function ktFetchFromApi(systemPrompt, userContent, { retries = 1, t
         error.name = 'AbortError';
         throw error;
     }
-    try {
-        assertKnowledgeInputBudget(requestDiagnostics);
-    } catch (error) {
-        // No transport is resolved or queued for a local refusal. Keep it in
-        // the same diagnostics ring as sent calls, without prompt contents.
-        recordApiCall({ module: 'knowledge', mode: 'local', ok: false,
-            errorClass: '_isInputBudgetError', requestDiagnostics,
-            ...(trigger ? { trigger } : {}), retries: 0, status: null,
-            durationMs: 0, usage: null });
-        throw error;
-    }
+    assertKnowledgeInputBudget(requestDiagnostics, { trigger });
     const resolved = resolveApiCall({ moduleSettings: settings });
     // `trigger` rides down to the coordinator (TODO §1) so auto scans classify
     // as background work and the api-call telemetry names the cause. `signal`

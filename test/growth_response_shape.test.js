@@ -170,7 +170,7 @@ describe('continuous capture', () => {
         expect(getCaptureCursor('Mara')).toMatchObject({ ts: 999000, index: 0 });
     });
 
-    test('Catch Up halves input-budget refusals in both phases without advancing either cursor', async () => {
+    test('Catch Up stops minimum-input refusals without redundant retries or cursor advances', async () => {
         setFakeChat([
             ...Array.from({ length: 90 }, (_, i) => ({ name: 'Mara', mes: `Mara takes watch ${i}.`, send_date: 1000 + i })),
             ...IN_FLIGHT,
@@ -183,8 +183,9 @@ describe('continuous capture', () => {
         const result = await runCatchUpCapture('Mara');
         expect(result).toMatchObject({ stoppedOnError: true, backfillBatches: 0, liveBatches: 0, added: 0 });
         const warnings = console.warn.mock.calls.map(args => args.join(' '));
-        expect(warnings.some(w => /backfill.*Halving to 40/.test(w))).toBe(true);
-        expect(warnings.some(w => /live.*Halving to 20/.test(w))).toBe(true);
+        // The fitter already tried the minimum complete window. Reducing the
+        // requested cap cannot make that minimum any smaller.
+        expect(warnings.some(w => /Halving/.test(w))).toBe(false);
         expect(result.errors).toEqual([expect.stringContaining('Nothing was sent.'), expect.stringContaining('Nothing was sent.')]);
         expect(fetchFn).not.toHaveBeenCalled();
         expect(getBackfillWatermark('Mara')).toBe(backfillBefore);

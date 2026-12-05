@@ -248,12 +248,14 @@ function fitEvidenceView(view, options) {
     };
     for (const item of [...ranked].reverse()) {
         if (protectedIds.has(item.id)) continue;
+        if (view.items.length <= (options.minimumItems || 0)) break;
         drop(item);
         if (fits()) return view;
     }
     // Serialization overhead/non-additivity can exhaust even reserved shares.
     for (const item of [...ranked].reverse()) {
         if (item.canon || !view.items.some(o => o.id === item.id)) continue;
+        if (view.items.length <= (options.minimumItems || 0)) break;
         drop(item);
         if (fits()) return view;
     }

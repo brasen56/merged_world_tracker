@@ -1,4 +1,5 @@
 /** Knowledge-only input budgeting. Never infer a limit from the main chat. */
+import { recordApiCall } from '../core/diagnostics.js';
 export const INPUT_BUDGET_MARGIN = 0.1;
 
 export function knowledgeInputAllowance(settings) {
@@ -30,10 +31,14 @@ export async function measureKnowledgeInput(systemPrompt, userContent, settings,
         guardRan: budget.contextLimit > 0 };
 }
 
-export function assertKnowledgeInputBudget(budget) {
+export function assertKnowledgeInputBudget(budget, { trigger = null } = {}) {
     if (!budget.guardRan || budget.needed <= budget.contextLimit) return;
     const error = new Error(`This request is about ${budget.needed.toLocaleString('en-US')} tokens including the response reserve and safety margin; the Knowledge model's context is ${budget.contextLimit.toLocaleString('en-US')}. Nothing was sent.`);
     Object.assign(error, budget, { _isInputBudgetError: true, _noRetry: true });
+    recordApiCall({ module: 'knowledge', mode: 'local', ok: false,
+        errorClass: '_isInputBudgetError', requestDiagnostics: budget,
+        ...(trigger ? { trigger } : {}), retries: 0, status: null,
+        durationMs: 0, usage: null });
     throw error;
 }
 

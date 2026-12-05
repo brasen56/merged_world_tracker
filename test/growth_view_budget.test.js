@@ -84,6 +84,45 @@ describe('budgeted Growth evidence view', () => {
 
 describe('complete Growth request fitting', () => {
     const content = view => `Fixed context\n${view ? formatProfileEvidence(view) : ''}`;
+    test('large stores use bounded host tokenization rather than per-item calls', async () => {
+        saveSettings({ contextLimit: 2200, maxTokens: 100 });
+        const file = fixture();
+        file.raw = Array.from({ length: 500 }, (_, i) => ({ ...file.raw[i % 60], id: `obs-${i}` }));
+        const counter = vi.spyOn(core, 'estimateTokens').mockImplementation(async text => measure(text));
+        await fitGrowthEvidenceRequest(file, 'system', content);
+        expect(counter.mock.calls.length).toBeLessThanOrEqual(20);
+    });
+
+    test('required evidence refuses instead of returning a zero-item view', async () => {
+        saveSettings({ contextLimit: 300, maxTokens: 100 });
+        const file = { raw: [{ id: 'obs-1', category: 'trait', claim: 'Unabridgeable '.repeat(500) }] };
+        await expect(fitGrowthEvidenceRequest(file, 'system', content, { requireEvidence: true }))
+            .rejects.toMatchObject({ _isInputBudgetError: true });
+    });
+
+    test.each(['generate', 'psychoanalyze'])('%s never dispatches after its last evidence item is too large', async kind => {
+        saveSettings({ apiUrl: 'https://example.test', modelName: 'test', contextLimit: 1000, maxTokens: 100 });
+        const file = { raw: [{ id: 'obs-1', category: 'trait', claim: 'Unabridgeable '.repeat(1000) }], consolidated: [], archivedRaw: [] };
+        Object.assign(getEvidenceFile('Mara'), file);
+        const api = vi.fn();
+        core.setFakeApi(api);
+        await expect(kind === 'generate' ? generateProfile('Mara', file.raw, '')
+            : generatePsychoanalyzeProfile('Mara', file.raw, ''))
+            .rejects.toMatchObject({ _isInputBudgetError: true });
+        expect(api).not.toHaveBeenCalled();
+    });
+
+    test('optional context yields to the last required evidence item', async () => {
+        saveSettings({ contextLimit: 1000, maxTokens: 100 });
+        const file = { raw: [{ id: 'obs-1', category: 'trait', claim: 'Observed behavior '.repeat(30) }] };
+        let optional = 'x'.repeat(3200);
+        const result = await fitGrowthEvidenceRequest(file, 'system', view => optional + content(view), {
+            requireEvidence: true,
+            dropContext: () => { if (!optional) return null; optional = ''; return 'chronicle'; },
+        });
+        expect(result.view.items).toHaveLength(1);
+        expect(result.view.fit.contextDropped).toEqual(['chronicle']);
+    });
     test('disabled limit leaves the original view alone', async () => {
         const result = await fitGrowthEvidenceRequest(fixture(), 'system', content);
         expect(result.view.fit).toBeUndefined();

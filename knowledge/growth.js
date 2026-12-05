@@ -318,7 +318,8 @@ export async function captureEvidence(name, uid, captureWindow = getIndexedMessa
         const windows = captureWindow.windows;
         const count = await fitGrowthWindow(GROWTH_EVIDENCE_PROMPT, captureWindow.count,
             n => buildContent(windows[n - 1]?.text || ''),
-            { dropContext: () => dropGrowthOptionalContext(context) });
+            { dropContext: () => dropGrowthOptionalContext(context),
+                minimumCount: windows.findIndex(window => window?.text) + 1 });
         Object.assign(captureWindow, windows[count - 1]);
         messages = captureWindow.text;
         if (captureWindow.boundary) captureWindow.cursor.identity = getOrCreateReceiptIdentity(captureWindow.boundary);
@@ -411,7 +412,7 @@ export async function generateProfile(name, observations, canon, onFit = () => {
     ].filter(Boolean).join('\n');
 
     const { view, content: userContent } = await fitGrowthEvidenceRequest(
-        getEvidenceFile(name, false) || { raw: observations }, GROWTH_PROFILE_PROMPT, buildContent);
+        getEvidenceFile(name, false) || { raw: observations }, GROWTH_PROFILE_PROMPT, buildContent, { requireEvidence: true });
     const raw = await ktFetchFromApi(GROWTH_PROFILE_PROMPT, userContent, { retries: 1 });
     onFit(view.fit);
     return normaliseOutput(raw);
@@ -470,7 +471,7 @@ export async function generatePsychoanalyzeProfile(name, observations, curatedEn
         return null;
     };
     const { view, content: userContent } = await fitGrowthEvidenceRequest(
-        getEvidenceFile(name, false) || { raw: observations }, GROWTH_PSYCHOANALYZE_PROMPT, buildContent, { dropContext });
+        getEvidenceFile(name, false) || { raw: observations }, GROWTH_PSYCHOANALYZE_PROMPT, buildContent, { dropContext, requireEvidence: true });
     const raw = await ktFetchFromApi(GROWTH_PSYCHOANALYZE_PROMPT, userContent, { retries: 1 });
     onFit(view.fit);
     return normaliseOutput(raw);
@@ -892,19 +893,27 @@ export async function runConsolidation(name, opts = {}) {
         // Snapshot the pool once: uncited stayers must not be presented twice,
         // and arrivals during the run belong to the next pass.
         const batches = [];
+        let fittingError;
         while (pool.length) {
-            const batch = await fitConsolidationBatch(name, pool);
+            let batch;
+            try {
+                batch = await fitConsolidationBatch(name, pool);
+            } catch (err) {
+                if (isCancellation(err) || !err._isInputBudgetError) throw err;
+                fittingError = err;
+                break;
+            }
             batches.push(batch);
             pool = pool.slice(batch.length);
             if (!manualBatches) break;
         }
         const totals = { consolidatedCount: 0, archivedCount: 0, totalConsolidated: 0,
-            consolidated: [], batchesApplied: 0, totalBatches: batches.length };
+            consolidated: [], batchesApplied: 0, totalBatches: batches.length + (fittingError ? 1 : 0) };
         try {
             for (const batch of batches) {
                 refuseIfGrowthPaused();
                 if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during consolidation — result discarded.');
-                opts.onProgress?.({ applied: totals.batchesApplied, total: batches.length });
+                opts.onProgress?.({ applied: totals.batchesApplied, total: totals.totalBatches });
                 const { consolidated, sourceIds } = await consolidateEvidence(name, { batch, trigger: opts.trigger });
                 if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during consolidation — result discarded.');
                 const stats = applyConsolidation(name, consolidated, sourceIds);
@@ -913,11 +922,12 @@ export async function runConsolidation(name, opts = {}) {
                 totals.totalConsolidated = stats.totalConsolidated;
                 totals.consolidated.push(...consolidated);
                 totals.batchesApplied++;
-                opts.onProgress?.({ applied: totals.batchesApplied, total: batches.length });
+                opts.onProgress?.({ applied: totals.batchesApplied, total: totals.totalBatches });
             }
+            if (fittingError) throw fittingError;
         } catch (err) {
-            Object.assign(err, { batchesApplied: totals.batchesApplied, totalBatches: batches.length });
-            if (!isCancellation(err)) err.message += ` ${totals.batchesApplied} of ${batches.length} batches applied; applied batches were kept.`;
+            Object.assign(err, { batchesApplied: totals.batchesApplied, totalBatches: totals.totalBatches });
+            if (!isCancellation(err)) err.message += ` ${totals.batchesApplied} of ${totals.totalBatches} batches applied; applied batches were kept.`;
             throw err;
         }
         return totals;
@@ -1056,6 +1066,7 @@ function buildDeltaWindow(sinceTs, maxMessages = DELTA_MAX_MESSAGES, minMessages
     // the cap accrued since the last cadence fire, processing the oldest batch
     // first and advancing the watermark to its max lets the next fire continue
     // forward — no un-processed messages are leapfrogged.
+    candidates.sort((a, b) => a.ts - b.ts || a.idx - b.idx);
     const window = candidates.slice(0, maxMessages);
 
     const lines = [];
@@ -1076,7 +1087,7 @@ function buildDeltaWindow(sinceTs, maxMessages = DELTA_MAX_MESSAGES, minMessages
     }
 
     const lastIdentity = !stampIdentity || lastIndex === null || lastIndex < 0 ? null : getOrCreateReceiptIdentity(chat[lastIndex]);
-    return { text: lines.join('\n'), maxTs, lastIndex, lastIdentity, count: lines.length, windowCount: window.length };
+    return { text: lines.join('\n'), maxTs, lastIndex, lastIdentity, boundary: chat[lastIndex], count: lines.length, windowCount: window.length };
 }
 
 /**
@@ -1168,14 +1179,21 @@ export async function runContinuousCapture(name, opts = {}) {
         const windows = Array.from({ length: delta.windowCount }, (_, i) => buildDeltaWindow(sinceTs, i + 1, 1, getCaptureCursor(name), false));
         const count = await fitGrowthWindow(GROWTH_EVIDENCE_PROMPT, delta.windowCount,
             n => buildContent(windows[n - 1]?.text || ''),
-            { dropContext: () => dropGrowthOptionalContext(context) });
+            { dropContext: () => dropGrowthOptionalContext(context),
+                minimumCount: windows.findIndex(window => window?.text) + 1 });
         delta = windows[count - 1];
-        delta.lastIdentity = getOrCreateReceiptIdentity(getChat()[delta.lastIndex]);
+        delta.lastIdentity = getOrCreateReceiptIdentity(delta.boundary);
     }
     const userContent = buildContent(delta.text);
 
 
-    const rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries, trigger: opts.trigger ?? null });
+    let rawResponse;
+    try {
+        rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries, trigger: opts.trigger ?? null });
+    } catch (err) {
+        err.fittedMessages = delta.windowCount;
+        throw err;
+    }
     // KNOWLEDGE-04: the API await is the long gap. A chat switch during it
     // means these observations belong to the outgoing chat and MUST NOT be
     // appended through the now-current evidence store — the caller's outer
@@ -1398,7 +1416,20 @@ export async function runIlsBackfillCapture(name, opts = {}) {
     // Process the OLDEST `maxMessages` of the pending set. Advancing the
     // backfill watermark only across this batch means repeat runs continue
     // forward rather than leapfrogging the remainder.
-    let window = pending.slice(0, maxMessages);
+    // With budgeting enabled, establish whole timestamp groups BEFORE the
+    // empty-text shortcut can commit a cursor. A stripped prefix may otherwise
+    // hide narrative at the same timestamp just beyond the message cap.
+    const ends = [];
+    const budgetEnabled = getSettings().contextLimit > 0;
+    if (budgetEnabled) {
+        for (let i = 0; i < pending.length; i++) {
+            if (i + 1 === pending.length || pending[i + 1].ts !== pending[i].ts) {
+                ends.push(i + 1);
+                if (i + 1 >= maxMessages) break;
+            }
+        }
+    }
+    let window = pending.slice(0, budgetEnabled ? ends[ends.length - 1] : maxMessages);
 
     // Build the formatted message string for the evidence prompt. We use the
     // ORIGINAL message text (verbatim), not the summary. The idx is synthetic
@@ -1469,25 +1500,27 @@ export async function runIlsBackfillCapture(name, opts = {}) {
         `Extract behavioral observations about ${name} from these messages. ${GROWTH_EVIDENCE_RESPONSE.reminder}`,
     ].filter(Boolean).join('\n');
 
-    // Timestamp-only backfill cursors must never split a simultaneous group.
-    const ends = [];
-    for (let i = 0; i < pending.length; i++) {
-        if (i + 1 === pending.length || pending[i + 1].ts !== pending[i].ts) {
-            ends.push(i + 1);
-            if (i + 1 >= maxMessages) break;
-        }
-    }
-    if (getSettings().contextLimit > 0) {
+    // Fit only at the timestamp-safe boundaries selected above.
+    if (budgetEnabled) {
         const groups = await fitGrowthWindow(GROWTH_EVIDENCE_PROMPT, ends.length,
             n => buildContent(formatWindow(pending.slice(0, ends[n - 1])).lines.join('\n')),
-            { dropContext: () => dropGrowthOptionalContext(context) });
+            { dropContext: () => dropGrowthOptionalContext(context),
+                minimumCount: ends.findIndex(end => formatWindow(pending.slice(0, end)).lines.length) + 1 });
         window = pending.slice(0, ends[groups - 1]);
         ({ lines, maxTs } = formatWindow(window));
     }
     const userContent = buildContent(lines.join('\n'));
 
 
-    const rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries: _retries });
+    let rawResponse;
+    try {
+        rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries: _retries });
+    } catch (err) {
+        // A timestamp-only cursor cannot retry a partial simultaneous group.
+        err.fittedMessages = window.length;
+        err.retryBoundaries = budgetEnabled ? ends.filter(end => end < window.length) : null;
+        throw err;
+    }
     if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during backfill — result discarded.');
     const cleaned = normaliseOutput(rawResponse);
     // Throws before the watermark commit below, so a wrong-shape reply leaves
@@ -1650,7 +1683,7 @@ export async function runCatchUpCapture(name, onProgress) {
     // watermark stops advancing (= no more pending history to process) or the
     // safety cap is hit.
     //
-    // On an output-length error or local input-budget refusal, halve and retry
+    // On an output-length error, shrink the fitted window and retry
     // (adaptive halving). Reasoning models are non-deterministic — a batch of
     // 80 messages that spiraled past the token budget will often succeed as two
     // batches of 40. This lets catch-up push through rich content that would
@@ -1671,15 +1704,20 @@ export async function runCatchUpCapture(name, onProgress) {
                 result = await runIlsBackfillCapture(name, { maxMessages: batchSize, _retries: 0 });
             } catch (err) {
                 if (isCancellation(err) || !scopeStillCurrent(scopeBefore).ok) throw err;
-                // Output length/input budget → retry the SAME messages smaller.
+                // Output length → retry the SAME messages with a smaller window.
+                // Local refusals already tested the minimum narrative window.
                 // The watermark hasn't advanced (the error happens before
                 // setBackfillWatermark), so a smaller batch re-attempts the
                 // oldest pending messages.
                 successes = 0; // reset AIMD success streak
-                if ((err._isLengthError || err._isInputBudgetError) && batchSize > ADAPTIVE_MIN_BATCH) {
-                    const halved = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(batchSize / 2));
+                const sentSize = err.fittedMessages ?? batchSize;
+                const target = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(sentSize / 2));
+                const halved = err.retryBoundaries
+                    ? Math.max(0, ...err.retryBoundaries.filter(end => end <= target && end >= ADAPTIVE_MIN_BATCH))
+                    : target;
+                if (err._isLengthError && halved >= ADAPTIVE_MIN_BATCH && halved < sentSize) {
                     console.warn(
-                        `[MWT:Knowledge] Catch-up backfill batch ${i + 1} hit token limit at ${batchSize} msgs. ` +
+                        `[MWT:Knowledge] Catch-up backfill batch ${i + 1} hit token limit at ${sentSize} msgs. ` +
                         `Halving to ${halved} and retrying.`
                     );
                     batchSize = halved;
@@ -1732,7 +1770,7 @@ export async function runCatchUpCapture(name, onProgress) {
     // and further batches would be noise. The remaining stragglers are picked
     // up by the next regular capture or the auto-capture cadence.
     //
-    // Same adaptive-halving + AIMD strategy for output length/input budget.
+    // Same adaptive-halving + AIMD strategy for output length.
     {
         let batchSize = DELTA_MAX_MESSAGES;
         let successes = 0;
@@ -1743,10 +1781,11 @@ export async function runCatchUpCapture(name, onProgress) {
             } catch (err) {
                 if (isCancellation(err) || !scopeStillCurrent(scopeBefore).ok) throw err;
                 successes = 0;
-                if ((err._isLengthError || err._isInputBudgetError) && batchSize > ADAPTIVE_MIN_BATCH) {
-                    const halved = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(batchSize / 2));
+                const sentSize = err.fittedMessages ?? batchSize;
+                const halved = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(sentSize / 2));
+                if (err._isLengthError && halved < sentSize) {
                     console.warn(
-                        `[MWT:Knowledge] Catch-up live batch ${i + 1} hit token limit at ${batchSize} msgs. ` +
+                        `[MWT:Knowledge] Catch-up live batch ${i + 1} hit token limit at ${sentSize} msgs. ` +
                         `Halving to ${halved} and retrying.`
                     );
                     batchSize = halved;

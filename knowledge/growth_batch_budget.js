@@ -4,7 +4,7 @@ import { captureScope, scopeStillCurrent } from '../core/scope.js';
 import { getSettings } from './settings.js';
 import { knowledgeInputAllowance, measureKnowledgeInput, assertKnowledgeInputBudget } from './input_budget.js';
 
-export async function fitGrowthWindow(system, count, buildContent, { dropContext } = {}) {
+export async function fitGrowthWindow(system, count, buildContent, { dropContext, minimumCount = 1 } = {}) {
     const settings = getSettings();
     if (!knowledgeInputAllowance(settings).contextLimit) return count;
     const scope = captureScope();
@@ -17,11 +17,11 @@ export async function fitGrowthWindow(system, count, buildContent, { dropContext
     // it prevents even one complete message from fitting. Never drop dossier.
     let minimum;
     while (true) {
-        minimum = await measure(1);
+        minimum = await measure(minimumCount);
         if (minimum.needed <= minimum.contextLimit) break;
         if (!dropContext?.()) assertKnowledgeInputBudget(minimum);
     }
-    let low = 1;
+    let low = minimumCount;
     let high = count;
     while (low < high) {
         const mid = Math.ceil((low + high) / 2);

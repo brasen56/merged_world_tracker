@@ -13,11 +13,10 @@ export function growthFitNotice(fit) {
         + (fit.contextDropped?.length ? ` Optional context omitted: ${fit.contextDropped.join(', ')}.` : '');
 }
 
-/** Pure view fitting uses cached per-form estimates. Host tokenizers may return
- * promises: resolve those costs outside the synchronous builder, then replay it.
- * Each unique form is tokenized once across all fitting retries.
+/** Rank evidence with cheap estimates. Reserve host tokenization for a bounded
+ * number of complete prompt candidates, independently of evidence-store size.
  */
-export async function fitGrowthEvidenceRequest(file, system, buildContent, { format = formatProfileEvidence, dropContext } = {}) {
+export async function fitGrowthEvidenceRequest(file, system, buildContent, { format = formatProfileEvidence, dropContext, requireEvidence = false } = {}) {
     const scope = captureScope();
     const assertCurrent = () => {
         if (!scopeStillCurrent(scope).ok) throw Object.assign(new Error('Growth request cancelled: chat scope changed.'), { name: 'AbortError' });
@@ -28,7 +27,6 @@ export async function fitGrowthEvidenceRequest(file, system, buildContent, { for
         const view = buildProfileEvidenceView(file);
         return { view, content: buildContent(view) };
     }
-    const cache = new Map();
     const resolve = async text => {
         let count;
         try { count = await estimateTokens(text); } catch { /* fallback */ }
@@ -48,19 +46,15 @@ export async function fitGrowthEvidenceRequest(file, system, buildContent, { for
     }
     let maxTokens = Math.max(0, allowance.inputAllowance - systemCost - fixed);
     let previousSize = Infinity;
+    let attempts = 0;
     while (true) {
         assertCurrent();
-        const pending = new Set();
-        const measure = text => {
-            if (cache.has(text)) return cache.get(text);
-            pending.add(text);
-            return Math.ceil(text.length / 4.5);
-        };
-        const view = buildProfileEvidenceView(file, { maxTokens, measure, format });
-        if (pending.size) {
-            await Promise.all([...pending].map(async text => cache.set(text, await resolve(text))));
-            continue;
-        }
+        // After eight corrections measure the mandatory minimum, rather than
+        // letting tokenizer non-additivity cause an unbounded preparation loop.
+        if (++attempts > 8) maxTokens = 0;
+        const measure = text => Math.ceil(text.length / 4.5);
+        const view = buildProfileEvidenceView(file, { maxTokens, measure, format,
+            minimumItems: requireEvidence ? 1 : 0 });
         const content = buildContent(view);
         const budget = await measureKnowledgeInput(system, content, settings, estimateTokens);
         assertCurrent();
@@ -68,16 +62,17 @@ export async function fitGrowthEvidenceRequest(file, system, buildContent, { for
         if (budget.needed <= budget.contextLimit) return { view, content };
         // Full-prompt tokenization is not additive. Retry a tighter view; never
         // send an oversized immutable canon/fixed payload or loop indefinitely.
-        if (content.length >= previousSize || !view.items.some(o => !o.canon)) {
+        if (content.length >= previousSize || attempts > 8 || !view.items.some(o => !o.canon)
+            || (requireEvidence && view.items.length <= 1)) {
             const dropped = dropContext?.();
             if (dropped) {
                 contextDropped.push(dropped);
                 fixed = await resolve(buildContent(null));
                 assertCurrent();
-                // Refit from the newly available allowance, retaining cached
-                // evidence costs and all canon rather than slicing the prompt.
+                // Refit from the newly available allowance without slicing canon.
                 maxTokens = Math.max(0, allowance.inputAllowance - systemCost - fixed);
                 previousSize = Infinity;
+                attempts = 0;
                 continue;
             }
             assertKnowledgeInputBudget(budget);
