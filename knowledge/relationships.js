@@ -894,7 +894,8 @@ export async function runRelationshipExtract({ trigger = null } = {}) {
     // evidence window, and `preserveOffScreen: false` opts the sealed log out
     // of the strip exception — the same policy as every other Knowledge call
     // site (see core/strip.js).
-    const messageLines = getRecentMessageLines({ maxMessages: 50, stableHistory: true, strip: true, preserveOffScreen: false, preserveSlots: true });
+    const messageLines = getRecentMessageLines({ maxMessages: 50, stableHistory: true, strip: true, preserveOffScreen: false, preserveSlots: true,
+        ...(getSettings().contextLimit > 0 ? { maxChars: Infinity } : {}) });
     if (!messageLines.some(Boolean)) throw new Error('No recent messages to scan for relationships.');
     const window = createKnowledgeWindow(messageLines, {}, { trigger, cadence: getSettings().relationshipAutoExtractEveryN });
 

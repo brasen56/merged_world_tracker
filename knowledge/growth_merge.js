@@ -3,7 +3,7 @@ import { normaliseOutput, parseJsonLenient } from '../core/index.js';
 import { clonePlainData } from '../core/schema.js';
 import { captureScope, scopeStillCurrent } from '../core/scope.js';
 import { isModulePausedForCurrentScope } from '../core/schema_status.js';
-import { getEvidenceFile, validateClaimMerges, applyClaimMerges } from './evidence.js';
+import { getEvidenceFile, validateClaimMerges, applyClaimMerges, isClaimMergeEligible } from './evidence.js';
 import { buildProfileEvidenceView, formatProfileEvidence } from './growth_timeline.js';
 import { fitGrowthWindow } from './growth_batch_budget.js';
 import { ktFetchFromApi } from './lorebook.js';
@@ -51,9 +51,16 @@ export function mergeClaimSpan(item) {
 
 /** Count distinct receipts without inventing chronology for undated evidence. */
 export function mergeSourceMessageCount(file, originals) {
+    return mergeSourceMessageSummary(file, originals).sourceMessages;
+}
+
+export function mergeSourceMessageSummary(file, originals) {
     const ids = new Set(originals.flatMap(c => c.sources || []));
     const receipts = [...(file.raw || []), ...(file.archivedRaw || [])].filter(o => ids.has(o.id));
-    return new Set(receipts.map(o => o.msgKey || (Number.isFinite(o.ts) && o.ts !== 0 ? `ts:${o.ts}` : `unknown:${o.id}`))).size;
+    const messageKey = o => o.msgKey || (o.tsSource === 'message' && Number.isFinite(o.ts) && o.ts !== 0 ? `ts:${o.ts}` : null);
+    const known = receipts.map(messageKey).filter(Boolean);
+    const resolved = new Set(receipts.filter(o => messageKey(o)).map(o => o.id));
+    return { sourceMessages: new Set(known).size, unknownSources: [...ids].filter(id => !resolved.has(id)).length };
 }
 
 /** No evidence writes: the caller must explicitly approve returned groups. */
@@ -66,7 +73,7 @@ export async function proposeClaimMerges(name, { onProgress } = {}) {
     state.consolidationInFlight.add(name);
     try {
         const file = clonePlainData(getEvidenceFile(name, false) || {});
-        const snapshot = (file.consolidated || []).filter(c => c.editedAt == null && !c.canon);
+        const snapshot = (file.consolidated || []).filter(isClaimMergeEligible);
         const eligible = new Set(snapshot.map(c => c.id));
         const items = buildProfileEvidenceView(file, { sampleBudget: 0 }).items.filter(c => eligible.has(c.id));
         const groups = [];
@@ -96,7 +103,7 @@ export async function proposeClaimMerges(name, { onProgress } = {}) {
                 for (const group of valid) {
                     const originals = group.ids.map(id => snapshot.find(c => c.id === id));
                     groups.push({ ...group, originals, spans: group.ids.map(id => mergeClaimSpan(items.find(c => c.id === id))),
-                        sourceMessages: mergeSourceMessageCount(file, originals) });
+                        ...mergeSourceMessageSummary(file, originals) });
                 }
                 batches++;
             }

@@ -340,11 +340,13 @@ export function checkObservation(record, label) {
     return null;
 }
 
-export function checkConsolidated(record, ancestors = new Set(), depth = 0) {
+export function checkConsolidated(record, ancestors = new Set(), depth = 0, ids = new Set()) {
     // A depth bound also protects walkers from damaged/cyclic imported history.
     if (depth > 50 || ancestors.has(record)) return { code: 'consolidated-invalid-history', message: 'Consolidated merge history is cyclic or too deep.' };
     if (!isObject(record)) return { code: 'consolidated-not-object', message: 'Consolidated observation must be an object.' };
     if (!isNonEmptyString(record.id)) return { code: 'consolidated-missing-id', message: 'Consolidated observation id must be a non-empty string.' };
+    if (ids.has(record.id)) return { code: 'consolidated-invalid-history', message: 'Consolidated merge history contains duplicate claim ids.' };
+    ids.add(record.id);
     if (!isNonEmptyString(record.claim)) return { code: 'consolidated-missing-claim', message: 'Consolidated claim must be a non-empty string.' };
     if (record.sources !== undefined && (!Array.isArray(record.sources)
         || record.sources.some(source => !isNonEmptyString(source)))) {
@@ -354,7 +356,7 @@ export function checkConsolidated(record, ancestors = new Set(), depth = 0) {
         const seen = new Set(ancestors).add(record);
         if (!Array.isArray(record.mergedFrom) || record.mergedFrom.length < 2
             || new Set(record.mergedFrom.map(c => c?.id)).size !== record.mergedFrom.length
-            || record.mergedFrom.some(c => !Array.isArray(c?.sources) || checkConsolidated(c, seen, depth + 1))) {
+            || record.mergedFrom.some(c => !Array.isArray(c?.sources) || checkConsolidated(c, seen, depth + 1, ids))) {
             return { code: 'consolidated-invalid-history', message: 'Consolidated merge history must contain valid original claims with sources.' };
         }
     }

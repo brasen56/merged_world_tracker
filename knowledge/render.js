@@ -540,7 +540,7 @@ function renderDetailForItem(item) {
     if (!item) return '<div class="kt-detail-empty">Select a proposal.</div>';
     const editorContent = item.mergedContent || item.proposedContent || '';
     const growth = item.type === GROWTH_ITEM_TYPE;
-    const evidence = growth ? growthDossierEvidence(getEvidenceFile(item.name, false), { includeArchived: true }) : [];
+    const evidence = growth ? growthDossierEvidence(getEvidenceFile(item.name, false), { includeArchived: true, includeHistory: true }) : [];
     const reviewHtml = growth ? `<div class="kt-growth-review kt-detail-section">
         <div class="kt-detail-label">Growth sentence changes</div>
         <p>The change list describes the model draft. Reviewer edits are authoritative; only Personality and Voice are written.</p>
@@ -624,12 +624,17 @@ function wireStagingEvents(el) {
             await openGrowthProfileModal(item.name, btn);
             if (!scopeStillCurrent(scope).ok) return;
             const modal = document.getElementById('kt-growth-modal');
-            const archived = getEvidenceFile(item.name, false)?.archivedRaw?.find(o => o.id === btn.dataset.evidenceId);
+            const { walkConsolidated } = await import('./evidence.js');
+            if (!scopeStillCurrent(scope).ok) return;
+            const file = getEvidenceFile(item.name, false);
+            const archived = [...(file?.archivedRaw || []), ...walkConsolidated(file?.consolidated)]
+                .find(o => o.id === btn.dataset.evidenceId);
             if (modal && archived && ![...modal.querySelectorAll('[data-obs-id]')].some(node => node.dataset.obsId === archived.id)) {
                 const audit = document.createElement('div');
                 audit.className = 'kt-growth-obs';
                 audit.dataset.obsId = archived.id;
-                audit.textContent = `Archived raw evidence — ${archived.id}: ${archived.claim}${archived.quote ? ` — “${archived.quote}”` : ''}`;
+                const label = file?.archivedRaw?.includes(archived) ? 'Archived raw evidence' : 'Original merged claim';
+                audit.textContent = `${label} — ${archived.id}: ${archived.claim}${archived.quote ? ` — “${archived.quote}”` : ''}`;
                 modal.querySelector('.kt-growth-content')?.append(audit);
             }
             const observation = [...(document.getElementById('kt-growth-modal')?.querySelectorAll('[data-obs-id]') || [])]
@@ -770,15 +775,17 @@ function wireStagingEvents(el) {
             const entry = item.supersededContent[idx];
             if (!entry) return;
             const currentContent = item.mergedContent || item.proposedContent || '';
+            const currentNotice = item.inputFitNotice;
             // Swap: old restored content becomes the active proposal; the
             // current proposal is pushed into the superseded stack at the
             // same position so the user can flip back if they change their mind.
             item.mergedContent = entry.content;
             item.proposedContent = entry.content;
+            item.inputFitNotice = entry.inputFitNotice;
             item.edited = true;
             const newSuperseded = [...item.supersededContent];
             newSuperseded.splice(idx, 1);
-            if (currentContent) newSuperseded.push({ content: currentContent, timestamp: Date.now() });
+            if (currentContent) newSuperseded.push({ content: currentContent, inputFitNotice: currentNotice, timestamp: Date.now() });
             item.supersededContent = newSuperseded;
             renderNpcsSubTab();
             ktSetStatus('Previous proposal restored.', 'success');
@@ -1162,6 +1169,8 @@ function wireStateTrackerEvents(el) {
                         // Preserve the user's manual edits; only refresh metadata.
                         stagingItem.id = existing.id;
                         stagingItem.edited = true;
+                        stagingItem.inputFitNotice = existing.inputFitNotice;
+                        stagingItem.supersededContent = existing.supersededContent;
                         stagingItem.mergedContent = existing.mergedContent;
                         stagingItem.proposedContent = existing.mergedContent || existing.proposedContent;
                         stagingItem.existingContent = existing.existingContent ?? stagingItem.existingContent;
@@ -1172,7 +1181,7 @@ function wireStateTrackerEvents(el) {
                         const outgoingContent = existing.mergedContent || existing.proposedContent;
                         stagingItem.id = existing.id;
                         stagingItem.supersededContent = outgoingContent
-                            ? [...priorSuperseded, { content: outgoingContent, timestamp: Date.now() }]
+                            ? [...priorSuperseded, { content: outgoingContent, inputFitNotice: existing.inputFitNotice, timestamp: Date.now() }]
                             : priorSuperseded;
                     }
                     state.stagingItems[existingIdx] = stagingItem;
@@ -1830,10 +1839,14 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
     modal.querySelectorAll('.kt-growth-obs-claim[contenteditable]').forEach(el => {
         const obsId = el.closest('.kt-growth-obs')?.dataset.obsId;
         if (!obsId) return;
+        let savedText = el.textContent;
         el.addEventListener('blur', async () => {
             const { updateRawObservation, updateConsolidated } = await import('./evidence.js');
             const update = el.closest('.kt-growth-obs')?.dataset.tier === 'consolidated' ? updateConsolidated : updateRawObservation;
-            if (!update(name, obsId, { claim: el.textContent.trim() })) flash('Evidence edit could not be saved.', 'error');
+            if (!update(name, obsId, { claim: el.textContent.trim() })) {
+                el.textContent = savedText;
+                flash('Evidence edit could not be saved.', 'error');
+            } else savedText = el.textContent;
         });
     });
 
@@ -1938,7 +1951,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             panel.setAttribute('aria-label', 'Review proposed claim merges');
             panel.innerHTML = `<h3>Review proposed merges</h3><p>Nothing has been changed. Accept or reject each group, then apply accepted groups.</p>`
                 + (review.split ? '<p>Input was split into batches. Duplicates across batches may remain.</p>' : '')
-                + review.groups.map((group, i) => `<fieldset data-merge-group="${i}"><legend>Group ${i + 1} · ${group.sourceMessages} distinct source messages</legend>`
+                + review.groups.map((group, i) => `<fieldset data-merge-group="${i}"><legend>Group ${i + 1} · ${group.sourceMessages} distinct source messages${group.unknownSources ? `; ${group.unknownSources} unknown source observations` : ''}</legend>`
                     + group.originals.map((original, j) => `<p>${escapeHtml(original.claim)}<br><small>${escapeHtml(group.spans[j])}</small></p>`).join('')
                     + `<p><strong>Replacement:</strong> ${escapeHtml(group.claim)}</p><p>Confidence: ${escapeHtml(group.confidence)}</p>`
                     + `<label for="kt-merge-accept-${i}"><input id="kt-merge-accept-${i}" type="radio" name="kt-merge-${i}" value="accept"> Accept</label> `

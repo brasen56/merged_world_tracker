@@ -366,7 +366,8 @@ export function getRecentMessageLines(count = 50) {
     return (chat || []).slice(Math.max(0, end - count), end).map(m => {
         if (!m.mes || m.is_system) return '';
         const name = m.is_user ? (m.name || 'User') : (m.name || 'Assistant');
-        return `${name}: ${stripNonNarrative(m.mes, { preserveOffScreen: false })}`;
+        const text = stripNonNarrative(m.mes, { preserveOffScreen: false });
+        return text.trim() ? `${name}: ${text}` : '';
     });
 }
 

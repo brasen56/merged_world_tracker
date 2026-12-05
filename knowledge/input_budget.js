@@ -53,20 +53,25 @@ export function createKnowledgeWindow(lines, context = {}, { trigger = null, cad
     let messagesUsed = messagesRequested;
     const contextDropped = [];
     const minimumCount = Math.min(messagesRequested, trigger === 'auto' ? Math.max(10, 2 * cadence) : 10);
-    const metadata = () => ({ messagesRequested, messagesUsed, contextDropped: [...contextDropped] });
+    const metadata = () => ({ messagesRequested, messagesUsed, contextDropped: [...contextDropped],
+        chronicleDropped: contextDropped.includes('chronicle'), worldStateDropped: contextDropped.includes('worldState') });
     return {
         metadata,
         async fit(system, buildContent) {
             const build = n => buildContent(n ? lines.slice(-n).filter(Boolean).join('\n') : '', context);
             messagesUsed = await fitKnowledgeWindow(system, messagesUsed, build, {
                 minimumCount, trigger,
-                diagnostics: n => ({ messagesRequested, messagesUsed: n, contextDropped: [...contextDropped] }),
+                diagnostics: n => ({ ...metadata(), messagesUsed: n }),
                 dropContext: () => {
                     const key = dropKnowledgeOptionalContext(context);
                     if (key) contextDropped.push(key);
                     return key;
                 },
             });
+            if (!messagesUsed || !lines.slice(-messagesUsed).some(line => typeof line === 'string' && line.trim())) {
+                throw Object.assign(new Error('No usable recent messages remain in the fitted Knowledge window. Nothing was sent.'),
+                    { _isInputBudgetError: true, _noRetry: true });
+            }
             return build(messagesUsed);
         },
     };

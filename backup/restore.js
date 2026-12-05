@@ -135,6 +135,8 @@ function mergeEvidenceFile(current, incoming, name) {
     // Existing metadata is user/chat-local history. Do not replace it with an
     // imported value merely because the outer evidence file has the same name.
     if (!current?.meta && incoming?.meta) result.meta = cloneBackupData(incoming.meta);
+    const highWater = Math.max(current?.meta?.consolidatedHighWater || 0, incoming?.meta?.consolidatedHighWater || 0);
+    if (highWater) result.meta = { ...result.meta, consolidatedHighWater: highWater };
     if (current?.enrolled === undefined && incoming?.enrolled !== undefined) result.enrolled = incoming.enrolled;
     return { data: result, summary };
 }
@@ -737,7 +739,8 @@ export function planRestore(envelope, current = {}, {
         }
 
         let planned;
-        if (name === 'chronicle') planned = mergeChronicle(currentData, data, {
+        if (currentBlocked) planned = { data: currentData, summary: emptySummary() };
+        else if (name === 'chronicle') planned = mergeChronicle(currentData, data, {
             restoreSessionConfig: restoreChronicleSettings,
         });
         else if (name === 'knowledgeEvidence') planned = mergeNamedFiles(currentData, data, mergeEvidenceFile);

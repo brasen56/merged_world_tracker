@@ -605,6 +605,7 @@ export function orphanedProfilesWarning(orphaned, { prospective = false } = {}) 
  * @param {EvidenceFile} file
  */
 function touch(file) {
+    file.meta ||= {};
     file.meta.updatedAt = Date.now();
     return saveEvidenceMap();
 }
@@ -631,12 +632,20 @@ function obsIdSequence(file, tier) {
     const scan = tier === 'raw'
         ? [...(file.raw || []), ...(file.archivedRaw || [])]
         : [...walkConsolidated(file.consolidated)];
-    let max = 0;
+    let max = tier === 'consolidated' && Number.isSafeInteger(file.meta?.consolidatedHighWater)
+        ? Math.max(0, file.meta.consolidatedHighWater) : 0;
     for (const entry of scan) {
         const seq = obsSeq(entry.id);
         if (seq != null) max = Math.max(max, seq);
     }
-    return () => `${prefix}${String(++max).padStart(3, '0')}`;
+    return () => {
+        max++;
+        if (tier === 'consolidated') {
+            file.meta ||= {};
+            file.meta.consolidatedHighWater = max;
+        }
+        return `${prefix}${String(max).padStart(3, '0')}`;
+    };
 }
 
 /**
@@ -1227,6 +1236,7 @@ function repeatedClaimPositions(file) {
     const firstIndex = new Map();
     (Array.isArray(file?.consolidated) ? file.consolidated : []).forEach((con, index) => {
         if (!con || typeof con !== 'object' || !Array.isArray(con.sources) || con.sources.length === 0) return;
+        if (con.mergedFrom !== undefined || con.editedAt != null || con.canon) return;
         const sources = [...new Set(con.sources.map(String))].sort();
         const key = `${claimIdentityKey(con.category, con.claim)}|${JSON.stringify(sources)}`;
         if (firstIndex.has(key)) out.push({ index, keptIndex: firstIndex.get(key) });
@@ -1309,6 +1319,7 @@ export function updateConsolidated(name, id, patch) {
     const con = (file.consolidated || []).find(c => c.id === id);
     if (!con) return false;
     const claim = patch.claim != null ? String(patch.claim).trim() : con.claim;
+    if (!claim) return false;
     const category = patch.category != null ? validCategory(patch.category) : con.category;
     if (claim === con.claim && category === con.category) return true;
     con.claim = claim;
@@ -1318,7 +1329,7 @@ export function updateConsolidated(name, id, patch) {
 }
 
 /** Include undo history whenever walking claim ids or source references. */
-function* walkConsolidated(claims = []) {
+export function* walkConsolidated(claims = []) {
     for (const claim of claims || []) {
         yield claim;
         if (Array.isArray(claim.mergedFrom)) yield* walkConsolidated(claim.mergedFrom);
@@ -1338,13 +1349,19 @@ export function validateClaimMerges(file, groups, snapshot) {
             || !['low', 'medium', 'high'].includes(group.confidence)) continue;
         const originals = group.ids.map(id => live.get(id));
         if (group.ids.some((id, i) => used.has(id) || !presented.has(id) || !originals[i]
-            || originals[i].editedAt != null || originals[i].canon
+            || !isClaimMergeEligible(originals[i])
             || fingerprintValue(originals[i]) !== fingerprintValue(presented.get(id)))
             || originals.some(c => c.category !== originals[0].category)) continue;
         group.ids.forEach(id => used.add(id));
         valid.push({ ids: [...group.ids], claim: group.claim.trim(), confidence: group.confidence });
     }
     return valid;
+}
+
+/** An original must remain schema-valid after becoming nested undo history. */
+export function isClaimMergeEligible(claim) {
+    return !!claim && claim.editedAt == null && !claim.canon
+        && Array.isArray(claim.sources) && !checkConsolidated(claim);
 }
 
 /** Apply approved groups in one checked commit, rechecking the presented records. */
@@ -1354,20 +1371,25 @@ export function applyClaimMerges(name, groups, snapshot) {
     if (!valid.length) return { ok: true, mergedCount: 0, createdCount: 0 };
     const nextId = obsIdSequence(file, 'consolidated');
     const removed = new Set();
-    const merged = valid.map(group => {
+    const merged = [];
+    for (const group of valid) {
         const originals = group.ids.map(id => file.consolidated.find(c => c.id === id));
-        group.ids.forEach(id => removed.add(id));
         const times = key => originals.map(c => c[key]).filter(Number.isFinite);
         const first = times('firstSeen');
         const last = times('lastSeen');
-        return { id: nextId(), category: originals[0].category, claim: group.claim,
+        const candidate = { id: nextId(), category: originals[0].category, claim: group.claim,
             confidence: group.confidence, sources: [...new Set(originals.flatMap(c => c.sources || []))],
             firstSeen: first.length ? Math.min(...first) : null,
             lastSeen: last.length ? Math.max(...last) : null,
             mergedFrom: clonePlainData(originals), mergedAt: Date.now() };
-    });
-    // Never let schema quarantine of an over-deep merge remove its originals.
-    if (merged.some(c => checkConsolidated(c))) return { ok: false, mergedCount: 0, createdCount: 0, reason: 'Merge history would exceed the safe depth.' };
+        if (checkConsolidated(candidate)) continue;
+        group.ids.forEach(id => removed.add(id));
+        merged.push(candidate);
+    }
+    if (!merged.length) {
+        _resetEvidenceStaging();
+        return { ok: true, mergedCount: 0, createdCount: 0 };
+    }
     file.consolidated = [...file.consolidated.filter(c => !removed.has(c.id)), ...merged];
     const saved = touch(file);
     return saved.ok ? { ok: true, mergedCount: removed.size, createdCount: merged.length }
@@ -1381,6 +1403,10 @@ export function unmergeConsolidated(name, id) {
     if (!Array.isArray(claim?.mergedFrom) || claim.mergedFrom.length < 2) return false;
     const occupied = new Set(file.consolidated.filter(c => c.id !== id).map(c => c.id));
     if (claim.mergedFrom.some(c => occupied.has(c.id))) return false;
+    // Reserve the retiring parent as well as every retained undo id.
+    file.meta ||= {};
+    file.meta.consolidatedHighWater = Math.max(file.meta.consolidatedHighWater || 0,
+        ...[...walkConsolidated(file.consolidated)].map(c => obsSeq(c.id) || 0));
     file.consolidated = file.consolidated.flatMap(c => c.id === id ? clonePlainData(claim.mergedFrom) : [c]);
     return touch(file).ok;
 }

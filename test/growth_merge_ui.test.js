@@ -65,3 +65,14 @@ test('focusing and blurring unchanged text keeps claims eligible for merge propo
     expect(api).toHaveBeenCalledOnce();
     expect(getEvidenceFile('Mara')).toEqual(before);
 });
+
+test('blank inline edits restore the saved text without removing evidence', async () => {
+    await refreshOpenGrowthModal('Mara');
+    const before = structuredClone(getEvidenceFile('Mara'));
+    const editor = document.querySelector('.kt-growth-obs-claim');
+    const text = editor.textContent;
+    editor.textContent = ' ';
+    editor.dispatchEvent(new Event('blur'));
+    await vi.waitFor(() => expect(editor.textContent).toBe(text));
+    expect(getEvidenceFile('Mara')).toEqual(before);
+});

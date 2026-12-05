@@ -14,7 +14,7 @@ import { bumpEpoch, _resetEpoch } from '../core/scope.js';
 import { pauseStore, resumeStore } from '../core/schema_status.js';
 import { appendGrowthApprovalToBook, readGrowthHistoryContainer, isGrowthHistoryEntry } from '../knowledge/growth_history.js';
 import { getHistory } from '../knowledge/lorebook.js';
-import { applyConsolidation } from '../knowledge/evidence.js';
+import { applyConsolidation, applyClaimMerges, saveEvidenceMap } from '../knowledge/evidence.js';
 
 vi.mock('../knowledge/growth.js', async importOriginal => ({ ...await importOriginal(), loadProfile: vi.fn(async () => 'A patient captain.') }));
 
@@ -211,6 +211,30 @@ test('pending Growth evidence links survive raw evidence consolidation', async (
     expect(el.textContent).toContain('deleted — no longer on file');
     el.querySelector('[data-evidence-id="obs-1"]').click();
     await vi.waitFor(() => expect(document.querySelector('#kt-growth-modal [data-obs-id="obs-1"]')?.textContent).toContain('Archived raw evidence'));
+});
+
+test('pending Growth citations open originals retained inside merge history', async () => {
+    const file = getEvidenceFile(NAME);
+    file.consolidated = [1, 2].map(n => ({ id: `con-00${n}`, category: 'trait', claim: `Original ${n}`, sources: ['obs-1'] }));
+    saveEvidenceMap();
+    const item = makeItem();
+    item.changes[0].evidenceIds = ['con-001'];
+    applyClaimMerges(NAME, [{ ids: ['con-001', 'con-002'], claim: 'Merged claim', confidence: 'high' }], structuredClone(file.consolidated));
+    show([item]);
+    expect(el.textContent).not.toContain('con-001 — no longer on file');
+    el.querySelector('[data-evidence-id="con-001"]').click();
+    await vi.waitFor(() => expect(document.querySelector('#kt-growth-modal [data-obs-id="con-001"]')?.textContent)
+        .toContain('Original merged claim — con-001: Original 1'));
+});
+
+test('restoring a superseded proposal swaps its fit notice with its text', () => {
+    show([{ id: 'scan', name: NAME, uid: 0, type: 'major', action: 'update',
+        existingContent: BODY, proposedContent: GROWN, inputFitNotice: '40 of 50 messages used',
+        supersededContent: [{ content: BODY, inputFitNotice: '15 of 50 messages used', timestamp: 1 }] }]);
+    el.querySelector('.kt-superseded-restore').click();
+    expect(state.stagingItems[0]).toMatchObject({ proposedContent: BODY, inputFitNotice: '15 of 50 messages used' });
+    expect(state.stagingItems[0].supersededContent[0]).toMatchObject({ content: GROWN, inputFitNotice: '40 of 50 messages used' });
+    expect(el.textContent).toContain('15 of 50 messages used');
 });
 
 test('reviewer restores a proposed removal before accepting without recording that removal', async () => {

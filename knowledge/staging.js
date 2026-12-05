@@ -373,6 +373,8 @@ export function mergeScanResults(newItems, removeNotification) {
                     ...item,
                     id: existing.id,
                     edited: true,
+                    inputFitNotice: existing.inputFitNotice,
+                    supersededContent: existing.supersededContent,
                     reviewerBaseline: existing.reviewerBaseline ?? existing.proposedContent,
                     mergedContent: existing.mergedContent,
                     proposedContent: existing.mergedContent || existing.proposedContent,
@@ -388,7 +390,7 @@ export function mergeScanResults(newItems, removeNotification) {
                     ...item,
                     id: existing.id,
                     supersededContent: outgoingContent
-                        ? [...priorSuperseded, { content: outgoingContent, timestamp: Date.now() }]
+                        ? [...priorSuperseded, { content: outgoingContent, inputFitNotice: existing.inputFitNotice, timestamp: Date.now() }]
                         : priorSuperseded,
                 };
             }

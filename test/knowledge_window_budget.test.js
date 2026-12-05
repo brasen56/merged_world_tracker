@@ -7,7 +7,7 @@ import { runScan, runStateUpdate, runNpcUpdate, runNpcEnrich, runDossierFieldRef
 import { runRelationshipExtract } from '../knowledge/relationships.js';
 import { createKnowledgeWindow, fitKnowledgeWindow, knowledgeWindowNotice } from '../knowledge/input_budget.js';
 import { clearAutoBudgetRefusal, notifyAutoBudgetRefusal } from '../knowledge/auto_budget_notice.js';
-import { buildStagingItems } from '../knowledge/staging.js';
+import { buildStagingItems, mergeScanResults } from '../knowledge/staging.js';
 
 const entry = '[Dossier] Mara | Human | Watcher\nRole: Watcher';
 const calls = [
@@ -135,4 +135,30 @@ test('auto refusal notices dedupe by chat/type and rearm only after success', ()
     clearAutoBudgetRefusal('scan', a); notifyAutoBudgetRefusal('scan', error, a);
     expect(core.getFakeNotifications()).toHaveLength(4);
     expect(notifyAutoBudgetRefusal('scan', new Error('network'), a)).toBe(false);
+});
+
+test('fitting cannot dispatch an empty suffix after dropping the only narrative message', async () => {
+    const window = createKnowledgeWindow(['Mara: Message oversized', ...Array(10).fill('')]);
+    vi.spyOn(core, 'estimateTokens').mockImplementation(text => text.includes('oversized') ? 10000 : 1);
+    await expect(window.fit('', text => text)).rejects.toMatchObject({ _isInputBudgetError: true, _noRetry: true });
+});
+
+test('relationship budgeting sees the full slot count before the legacy character cap', async () => {
+    saveSettings({ relationshipAutoExtractEveryN: 10 });
+    core.setFakeChat([...Array.from({ length: 50 }, (_, i) => ({ name: 'Mara', mes: i === 43 ? 'x'.repeat(500001) : `Message ${i}` })), {}, {}]);
+    vi.spyOn(core, 'estimateTokens').mockImplementation(text => text.includes('x'.repeat(100)) ? 10000 : 1);
+    const api = vi.fn(); core.setFakeApi(api);
+    await expect(runRelationshipExtract({ trigger: 'auto' })).rejects.toMatchObject({ _isInputBudgetError: true });
+    expect(api).not.toHaveBeenCalled();
+});
+
+test('rescans retain the fit notice alongside edited and superseded proposal text', () => {
+    state.stagingItems = [{ id: 'old', name: 'Mara', uid: 7, type: 'major', proposedContent: 'old text', inputFitNotice: '15 of 50' }];
+    mergeScanResults([{ id: 'new', name: 'Mara', uid: 7, type: 'major', proposedContent: 'new text', inputFitNotice: '40 of 50' }], () => {});
+    expect(state.stagingItems[0].supersededContent[0]).toMatchObject({ content: 'old text', inputFitNotice: '15 of 50' });
+    state.stagingItems[0].edited = true;
+    mergeScanResults([{ id: 'next', name: 'Mara', uid: 7, type: 'major', proposedContent: 'next text', inputFitNotice: '50 of 50' }], () => {});
+    expect(state.stagingItems[0]).toMatchObject({ proposedContent: 'new text', inputFitNotice: '40 of 50' });
+    expect(state.stagingItems[0].supersededContent[0].inputFitNotice).toBe('15 of 50');
+    state.stagingItems = [];
 });

@@ -421,6 +421,8 @@ export function onMessageReceived({ countMessage = true } = {}) {
                                 // Preserve the user's manual edits; only refresh metadata.
                                 stagingItem.id = existing.id;
                                 stagingItem.edited = true;
+                                stagingItem.inputFitNotice = existing.inputFitNotice;
+                                stagingItem.supersededContent = existing.supersededContent;
                                 stagingItem.mergedContent = existing.mergedContent;
                                 stagingItem.proposedContent = existing.mergedContent || existing.proposedContent;
                                 stagingItem.existingContent = existing.existingContent ?? stagingItem.existingContent;
@@ -431,7 +433,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                                 const outgoingContent = existing.mergedContent || existing.proposedContent;
                                 stagingItem.id = existing.id;
                                 stagingItem.supersededContent = outgoingContent
-                                    ? [...priorSuperseded, { content: outgoingContent, timestamp: Date.now() }]
+                                    ? [...priorSuperseded, { content: outgoingContent, inputFitNotice: existing.inputFitNotice, timestamp: Date.now() }]
                                     : priorSuperseded;
                             }
                             state.stagingItems[existingIdx] = stagingItem;

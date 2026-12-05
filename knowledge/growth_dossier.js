@@ -2,7 +2,7 @@
 import { validateFieldValue } from './field_contract.js';
 import { GROWTH_DOSSIER_CEILINGS, GROWTH_DOSSIER_DEFAULT_LIMITS } from './growth_dossier_state.js';
 import { getGrowthDossierSettings, getRegistryEntry } from './registry.js';
-import { getEvidenceFile } from './evidence.js';
+import { getEvidenceFile, walkConsolidated } from './evidence.js';
 import { ktFetchFromApi, loadEntryContent, loadProfileContent } from './lorebook.js';
 import { getActiveGrowthApproval, readGrowthHistoryContainer } from './growth_history.js';
 import { getLorebookName } from './scope.js';
@@ -32,9 +32,9 @@ export function extractGrowthDossierLines(content) {
 }
 
 /** Whitelist evidence properties: receipts, quotes, source payloads never travel. */
-export function growthDossierEvidence(file, { includeArchived = false } = {}) {
+export function growthDossierEvidence(file, { includeArchived = false, includeHistory = false } = {}) {
     return [
-        ...(file?.consolidated || []).map(o => ({ id: o.id, category: o.category,
+        ...(includeHistory ? [...walkConsolidated(file?.consolidated)] : file?.consolidated || []).map(o => ({ id: o.id, category: o.category,
             claim: o.claim, firstSeen: o.firstSeen ?? null, canon: false, tier: 'consolidated' })),
         ...(file?.raw || []).map(o => ({ id: o.id, category: o.category,
             claim: o.claim, ts: o.ts ?? null, canon: !!o.canon, tier: 'raw' })),

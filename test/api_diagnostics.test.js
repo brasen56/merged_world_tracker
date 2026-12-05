@@ -10,6 +10,10 @@ import {
     recordApiCall,
 } from '../core/diagnostics.js';
 import { fetchFromApi, fetchViaConnectionProfile } from '../core/api.js';
+import { createKnowledgeWindow, measureKnowledgeInput } from '../knowledge/input_budget.js';
+import { saveSettings } from '../knowledge/settings.js';
+import { normaliseApiCall } from '../diagnostics_panel/last_request.js';
+import * as core from './stubs/core.js';
 
 beforeEach(() => {
     _resetDiagnostics();
@@ -45,6 +49,23 @@ describe('API call diagnostics store', () => {
 });
 
 describe('fetchFromApi diagnostics', () => {
+    test('fitted context omissions survive the production transport and Last Request projection', async () => {
+        core.resetCoreStubs();
+        saveSettings({ scope: 'global', contextLimit: 1000, maxTokens: 600 });
+        vi.spyOn(core, 'estimateTokens').mockImplementation(text => text.length);
+        const window = createKnowledgeWindow(Array(10).fill('m'), { chronicle: 'c'.repeat(400), worldState: '' });
+        const content = await window.fit('', (messages, context) => context.chronicle + messages);
+        const budget = await measureKnowledgeInput('', content, { contextLimit: 1000, maxTokens: 600 }, text => text.length);
+        globalThis.fetch = vi.fn(async () => response({ choices: [{ message: { content: 'ok' } }] }));
+        await fetchFromApi({ systemPrompt: '', userContent: content,
+            settings: { apiUrl: 'https://example.test/v1', modelName: 'test', module: 'knowledge' }, retries: 0,
+            requestDiagnostics: { ...budget, ...window.metadata() } });
+        const call = getLastApiCall('knowledge');
+        expect(call.requestDiagnostics).toMatchObject({ messagesRequested: 10, messagesUsed: 10,
+            chronicleDropped: true, worldStateDropped: false });
+        expect(normaliseApiCall(call, Date.now()).requestDiagnostics).toMatchObject({ chronicleDropped: true, worldStateDropped: false });
+    });
+
     test('captures successful custom calls with status, usage, finish reason, and duration', async () => {
         globalThis.fetch = vi.fn(async () => response({
             choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
