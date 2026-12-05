@@ -839,8 +839,8 @@ the fixed parts differ.
 | Scan | `knowledge/lorebook.js:1555` | `getRecentMessages()`, 50 | tracked-NPC list; a projection per major NPC (dossier mode, or compact scans that own identity); player names; world state; chronicle | manual; auto every 10 | no (the fetch is outside the `try`) |
 | State update | `:1647` | 50 | state entry | manual; auto every 5 | no |
 | Update | `:1668` | 50 | entry, world state | manual | yes (the bug) |
-| Enrich | `:1763` | 50 | entry, world state, chronicle | manual | yes (the bug) |
-| Field refresh | `:1911` | 50 | entry, world state, `<refresh_fields>` | manual | yes (the bug) |
+| Enrich | `:1770` | 50 | entry, world state, chronicle | manual | yes (the bug) |
+| Field refresh | `:1919` | 50 | entry, world state, `<refresh_fields>` | manual | yes (the bug) |
 | Relationship extract | `knowledge/relationships.js:875` | core `getRecentMessages`, 50 | known-NPC roster | auto every 10 | no |
 
 - Enrich fails first among the per-NPC calls because it carries the most
@@ -891,7 +891,7 @@ prevent (`buildScanEntryProjection`, `lorebook.js:1417`).
 | Call | Minimum | Why |
 | --- | --- | --- |
 | Manual: Scan, State update, Update, Enrich, Field refresh | 10 messages | Below this the call has too little to work from. Enrich in particular is asked to fill every field. Open item (§12.8). |
-| Auto: Scan, State update, Relationship extract | the larger of 10 and the call's cadence (`npcAutoScanEveryN`, `autoTriggerEveryN`, `relationshipAutoExtractEveryN`) | A window shorter than the cadence leaves messages between runs that no run ever sees. This is the one cursor-like risk here. |
+| Auto: Scan, State update, Relationship extract | the larger of 10 and twice the call's cadence (`npcAutoScanEveryN`, `autoTriggerEveryN`, `relationshipAutoExtractEveryN`) | A window shorter than the cadence leaves messages between runs that no run ever sees. This is the one cursor-like risk here. |
 
 The minimum is capped at the requested window and at the messages available,
 so a short chat is never refused for being short. It counts the same chat
@@ -987,12 +987,14 @@ Host QA, on the 32k model with `contextLimit` set:
 
 1. **Manual minimum.** 10 messages for every manual call, or higher for
    Enrich, which is asked to fill every field?
+   - Lets stick with 10 messages for every manual call
 2. **Where the reduction shows.** Status line only, or on the staging card
    too? Enrich and Update results are reviewed later, after the status line
    is gone.
    - Let's try for the staging card as well
 3. **Auto refusals.** Toast once per call type per chat (§12.5), or a
    backoff like auto-consolidation's?
+   - Lets stick with Toast once per call type per chat
 4. **Enrich wording.** The prompt says "even from the full history"
    (`knowledge/prompts.js:256`), and the docblock (`lorebook.js:1752`) and
    button comment (`render.js:875`) say it reads full chat history. None of

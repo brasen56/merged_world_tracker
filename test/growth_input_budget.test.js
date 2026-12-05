@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import * as core from './stubs/core.js';
 import { getSettings, saveSettings } from '../knowledge/settings.js';
-import { ktFetchFromApi } from '../knowledge/lorebook.js';
-import { getLastApiCall } from '../core/diagnostics.js';
+import { ktFetchFromApi, runNpcUpdate, runNpcEnrich, runDossierFieldRefresh } from '../knowledge/lorebook.js';
+import { getApiCalls, getLastApiCall } from '../core/diagnostics.js';
+import { state } from '../knowledge/state.js';
 import { fetchFromApi, fetchViaConnectionProfile } from '../core/api.js';
 import { knowledgeInputAllowance, measureKnowledgeInput, addKnowledgeOverflowHint } from '../knowledge/input_budget.js';
 import { bumpEpoch, _resetEpoch } from '../core/scope.js';
@@ -173,6 +174,58 @@ describe('Knowledge input guard', () => {
         const enabled = new Error('maximum context length exceeded');
         addKnowledgeOverflowHint(enabled, 32768);
         expect(enabled.message).toBe('maximum context length exceeded');
+    });
+});
+
+describe('Callers react to the guard', () => {
+    // Scan, State update and Relationship extract fetch outside their retry
+    // `try`, so a refusal already leaves them unchanged. These three wrap the
+    // fetch in a 2-attempt loop that must not re-measure a larger prompt.
+    const NPC = 'Mara Voss';
+    const ENTRY = [
+        '[Dossier] Mara Voss | Human | weathered harbourmaster',
+        'Role: Harbourmaster',
+        'Current Agenda: Root out the smugglers.',
+    ].join('\n');
+    const CALLS = [
+        ['Update', () => runNpcUpdate(NPC, 7)],
+        ['Enrich', () => runNpcEnrich(NPC, 7)],
+        ['Field refresh', () => runDossierFieldRefresh(NPC, 7, ['agenda'])],
+    ];
+
+    beforeEach(() => {
+        saveSettings({ connectionProfileId: 'test-profile', scope: 'global' });
+        state.wiScript = { async loadWorldInfo() { return { entries: { 7: { uid: 7, comment: NPC, content: ENTRY } } }; } };
+        core.setFakeChat([
+            { is_user: true, mes: 'The harbour bells ring at dusk.' },
+            { is_user: false, mes: 'Mara Voss studies the cargo manifest.' },
+            { is_user: true, mes: 'Mara slams the ledger shut.' },
+            { is_user: false, mes: 'Mara posts extra watchers at the quay gates.' },
+            { is_user: true, mes: 'We leave before dawn.' },
+            { is_user: false, mes: 'The watchers take their positions.' },
+        ]);
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+    });
+    afterEach(() => { state.wiScript = null; });
+
+    test.each(CALLS)('%s: a refusal is thrown once as-is, with no transport call', async (_label, call) => {
+        saveSettings({ contextLimit: 300, maxTokens: 50 });
+        const fetchFn = vi.fn(() => '{}');
+        core.setFakeApi(fetchFn);
+        const error = await call().catch(e => e);
+        // Not "did not return the expected JSON after 2 attempts".
+        expect(error.message).toMatch(/^This request is about [\d,]+ tokens.*Nothing was sent\.$/);
+        expect(error).toMatchObject({ _isInputBudgetError: true, _noRetry: true, contextLimit: 300 });
+        expect(getApiCalls().filter(c => c.errorClass === '_isInputBudgetError')).toHaveLength(1);
+        expect(fetchFn).not.toHaveBeenCalled();
+    });
+
+    test.each(CALLS)('%s: an error the transport gave up on gets no second attempt', async (_label, call) => {
+        saveSettings({ contextLimit: 0 });
+        const fetchFn = vi.fn(() => { throw Object.assign(new Error('API error 401: invalid API key'), { _noRetry: true }); });
+        core.setFakeApi(fetchFn);
+        await expect(call()).rejects.toThrow('API error 401: invalid API key');
+        expect(fetchFn).toHaveBeenCalledTimes(1);
     });
 });
 

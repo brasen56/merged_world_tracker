@@ -1706,7 +1706,14 @@ export async function runNpcUpdate(name, uid) {
             // prompt after the user already switched. isCancellation() covers
             // both the coordinator's marked JobCancelledError and the native
             // AbortError a mid-wire abort produces.
-            if (isCancellation(err)) throw err;
+            //
+            // A _noRetry error is final too: the input guard refuses before
+            // anything is sent (input_budget.js), and the transport marks the
+            // replies a retry cannot fix (4xx, bad URL, no content). The
+            // reminder only inflates a prompt that was already too large, and
+            // "did not return the expected JSON" misreports a request that was
+            // never sent.
+            if (isCancellation(err) || err?._noRetry) throw err;
             lastError = err;
             console.warn(`[MWT:Knowledge] runNpcUpdate response rejected (attempt ${attempt}): ${err.message}`);
             if (attempt < 2) continue;
@@ -1802,8 +1809,9 @@ export async function runNpcEnrich(name, uid) {
             assertResponseShape(result, DOSSIER_ENRICH_RESPONSE, { op: 'npc_enrich', attempt });
         } catch (err) {
             // Coordinator cancellation — see runNpcUpdate's catch above: an
-            // aborted call is rethrown, never retried at a fresh epoch.
-            if (isCancellation(err)) throw err;
+            // aborted call is rethrown, never retried at a fresh epoch. A
+            // _noRetry error (the input guard's refusal) is final there too.
+            if (isCancellation(err) || err?._noRetry) throw err;
             lastError = err;
             console.warn(`[MWT:Knowledge] runNpcEnrich response rejected (attempt ${attempt}): ${err.message}`);
             if (attempt < 2) continue;
@@ -1966,8 +1974,9 @@ export async function runDossierFieldRefresh(name, uid, fieldKeys) {
             assertResponseShape(result, DOSSIER_FIELD_REFRESH_RESPONSE, { op: 'dossier_field_refresh', attempt });
         } catch (err) {
             // Coordinator cancellation — see runNpcUpdate's catch above: an
-            // aborted call is rethrown, never retried at a fresh epoch.
-            if (isCancellation(err)) throw err;
+            // aborted call is rethrown, never retried at a fresh epoch. A
+            // _noRetry error (the input guard's refusal) is final there too.
+            if (isCancellation(err) || err?._noRetry) throw err;
             lastError = err;
             console.warn(`[MWT:Knowledge] runDossierFieldRefresh response rejected (attempt ${attempt}): ${err.message}`);
             if (attempt < 2) continue;
