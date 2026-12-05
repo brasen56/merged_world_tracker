@@ -45,7 +45,8 @@ import {
 // test barrel→stub alias.
 import { scopeStillCurrent } from '../core/scope.js';
 import { getOrCreateReceiptIdentity, getReceiptIdentity } from '../core/message_identity.js';
-import { buildProfileEvidenceView, formatProfileEvidence, formatConsolidationEvidence } from './growth_timeline.js';
+import { formatProfileEvidence, formatConsolidationEvidence } from './growth_timeline.js';
+import { fitGrowthEvidenceRequest } from './growth_view_budget.js';
 // Part 6 (§7.4) pause guard for the Growth profiler's direct entry points.
 // Direct import (not the barrel) so the REAL pause singleton is read even under
 // the test barrel→stub alias — the same rule knowledge/index.js applies to its
@@ -369,7 +370,7 @@ export async function captureEvidence(name, uid, captureWindow = getIndexedMessa
  * @param {string} canon — extracted canon facts from the existing entry
  * @returns {Promise<string>} profile prose
  */
-export async function generateProfile(name, observations, canon) {
+export async function generateProfile(name, observations, canon, onFit = () => {}) {
     if (!hasValidSettings()) throw new Error('No API connection configured.');
     if (!observations || observations.length === 0) {
         throw new Error('No evidence observations to synthesize a profile from.');
@@ -379,14 +380,11 @@ export async function generateProfile(name, observations, canon) {
     // observation includes its category, distilled claim, and the verbatim
     // quote receipt. Canon-flagged observations (user-promoted, authoritative)
     // are marked so the generator knows they outrank inference.
-    const evidenceText = formatProfileEvidence(buildProfileEvidenceView(getEvidenceFile(name, false)
-        || { raw: observations }));
-
-    const userContent = [
+    const buildContent = view => [
         `<target_npc>${name}</target_npc>`,
         '',
         '<evidence>',
-        evidenceText,
+        view ? formatProfileEvidence(view) : '',
         '</evidence>',
         '',
         canon ? `<canon>\n${canon}\n</canon>` : '',
@@ -395,7 +393,10 @@ export async function generateProfile(name, observations, canon) {
         `Write the character profile for ${name}.`,
     ].filter(Boolean).join('\n');
 
+    const { view, content: userContent } = await fitGrowthEvidenceRequest(
+        getEvidenceFile(name, false) || { raw: observations }, GROWTH_PROFILE_PROMPT, buildContent);
     const raw = await ktFetchFromApi(GROWTH_PROFILE_PROMPT, userContent, { retries: 1 });
+    onFit(view.fit);
     return normaliseOutput(raw);
 }
 
@@ -420,21 +421,18 @@ export async function generateProfile(name, observations, canon) {
  * @param {string} [worldContext] — optional world state + chronicle context
  * @returns {Promise<string>} psychoanalyze portrait prose
  */
-export async function generatePsychoanalyzeProfile(name, observations, curatedEntry, worldContext = '') {
+export async function generatePsychoanalyzeProfile(name, observations, curatedEntry, worldContext = '', onFit = () => {}) {
     if (!hasValidSettings()) throw new Error('No API connection configured.');
     if (!observations || observations.length === 0) {
         throw new Error('No evidence observations to synthesize a psychoanalyze profile from.');
     }
 
     // Format the evidence as a readable list (same format as generateProfile).
-    const evidenceText = formatProfileEvidence(buildProfileEvidenceView(getEvidenceFile(name, false)
-        || { raw: observations }));
-
-    const userContent = [
+    const buildContent = view => [
         `<target_npc>${name}</target_npc>`,
         '',
         '<evidence>',
-        evidenceText,
+        view ? formatProfileEvidence(view) : '',
         '</evidence>',
         '',
         curatedEntry ? `<curated_entry>\n${curatedEntry}\n</curated_entry>` : '',
@@ -444,7 +442,20 @@ export async function generatePsychoanalyzeProfile(name, observations, curatedEn
         `Write the psychoanalytic portrait for ${name}.`,
     ].filter(Boolean).join('\n');
 
+    const dropContext = () => {
+        for (const tag of ['chronicle', 'world_state']) {
+            const pattern = new RegExp(`<${tag}>[\\s\\S]*?</${tag}>\\s*`);
+            if (pattern.test(worldContext)) {
+                worldContext = worldContext.replace(pattern, '');
+                return tag === 'world_state' ? 'world state' : tag;
+            }
+        }
+        return null;
+    };
+    const { view, content: userContent } = await fitGrowthEvidenceRequest(
+        getEvidenceFile(name, false) || { raw: observations }, GROWTH_PSYCHOANALYZE_PROMPT, buildContent, { dropContext });
     const raw = await ktFetchFromApi(GROWTH_PSYCHOANALYZE_PROMPT, userContent, { retries: 1 });
+    onFit(view.fit);
     return normaliseOutput(raw);
 }
 
@@ -497,9 +508,10 @@ export async function runPsychoanalyzeProfile(name) {
     ].filter(Boolean).join('\n');
 
     // Step 4: generate the psychoanalytic portrait
-    const portrait = await generatePsychoanalyzeProfile(name, observations, curatedEntry || '', worldContext);
+    let inputFit;
+    const portrait = await generatePsychoanalyzeProfile(name, observations, curatedEntry || '', worldContext, fit => { inputFit = fit; });
 
-    return { observations, portrait, curatedEntry: curatedEntry || '' };
+    return { observations, portrait, curatedEntry: curatedEntry || '', inputFit };
 }
 
 // ─── Profile persistence ─────────────────────────────────────────────────────
@@ -626,7 +638,8 @@ export async function runGrowthProfile(name) {
     // fresh capture. This means re-running growth on an NPC with existing
     // evidence incorporates older observations too. Consolidated entries
     // (Slice 3) are read first when present.
-    const profile = await generateProfile(name, allEvidence, canon);
+    let inputFit;
+    const profile = await generateProfile(name, allEvidence, canon, fit => { inputFit = fit; });
 
     // If user overrides exist, append them to the generated profile so hand-
     // edits survive regeneration. (Slice 3)
@@ -639,7 +652,7 @@ export async function runGrowthProfile(name) {
         }
     }
 
-    return { observations: allEvidence, profile: finalProfile, canon, captureStats };
+    return { observations: allEvidence, profile: finalProfile, canon, captureStats, inputFit };
 }
 
 // ─── Capture-only orchestrator ───────────────────────────────────────────────
@@ -897,7 +910,8 @@ export async function regenerateProfile(name) {
         canon = extractCanonFromEntry(content);
     } catch { /* ignore */ }
 
-    const profile = await generateProfile(name, allEvidence, canon);
+    let inputFit;
+    const profile = await generateProfile(name, allEvidence, canon, fit => { inputFit = fit; });
 
     // Apply user overrides (Slice 3)
     const overrides = getUserOverrides(name);
@@ -909,7 +923,7 @@ export async function regenerateProfile(name) {
         }
     }
 
-    return { observations: allEvidence, profile: finalProfile, canon };
+    return { observations: allEvidence, profile: finalProfile, canon, inputFit };
 }
 
 // ─── Continuous incremental capture (Part A — the primary fix) ───────────────

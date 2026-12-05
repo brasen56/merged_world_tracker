@@ -1,0 +1,142 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import * as core from './stubs/core.js';
+import { saveSettings } from '../knowledge/settings.js';
+import { buildProfileEvidenceView, formatProfileEvidence } from '../knowledge/growth_timeline.js';
+import { fitGrowthEvidenceRequest, growthFitNotice } from '../knowledge/growth_view_budget.js';
+import { growthDossierPromptEvidence } from '../knowledge/growth_dossier.js';
+import { bumpEpoch } from '../core/scope.js';
+import { generateProfile, generatePsychoanalyzeProfile } from '../knowledge/growth.js';
+import { getEvidenceFile } from '../knowledge/evidence.js';
+
+const measure = text => Math.ceil(text.length / 4.5);
+function fixture() {
+    const raw = Array.from({ length: 60 }, (_, i) => ({ id: `obs-${String(i).padStart(3, '0')}`,
+        category: 'trait', claim: `Behavior ${i} ${'claim '.repeat(12)}`, quote: 'receipt '.repeat(50),
+        ts: 1000 + i * 100, tsSource: 'message', verified: true, canon: i === 0 }));
+    return { raw, consolidated: [], archivedRaw: [] };
+}
+
+beforeEach(() => { core.resetCoreStubs(); saveSettings({ contextLimit: 0, maxTokens: 100 }); });
+afterEach(() => vi.restoreAllMocks());
+
+describe('budgeted Growth evidence view', () => {
+    test('unbounded behavior is identical and the store is never mutated', () => {
+        const file = fixture();
+        const snapshot = structuredClone(file);
+        expect(buildProfileEvidenceView(file, { maxTokens: Infinity })).toEqual(buildProfileEvidenceView(file));
+        buildProfileEvidenceView(file, { maxTokens: 1800 });
+        expect(file).toEqual(snapshot);
+    });
+
+    test('degrades receipts before items, keeps canon in full, and states omissions', () => {
+        const file = fixture();
+        const view = buildProfileEvidenceView(file, { maxTokens: 4000, measure });
+        expect(view.items).toHaveLength(60);
+        expect(view.fit.lean).toBeGreaterThan(0);
+        const small = buildProfileEvidenceView(file, { maxTokens: 1500, measure });
+        expect(measure(formatProfileEvidence(small))).toBeLessThanOrEqual(1500);
+        expect(small.items.length).toBeLessThan(60);
+        expect(small.items.find(o => o.canon)).toMatchObject({ quote: file.raw[0].quote });
+        expect(small.items.find(o => o.canon).lean).toBeUndefined();
+        expect(formatProfileEvidence(small).split('\n')[0]).toContain('Showing');
+        expect(formatProfileEvidence(small)).toContain('not evidence that it stopped');
+        expect(buildProfileEvidenceView(file, { maxTokens: 1500, measure })).toEqual(small);
+    });
+
+    test('early/middle reservations preserve whole items while late evidence wins the general pool', () => {
+        const view = buildProfileEvidenceView(fixture(), { maxTokens: 1800, measure });
+        expect(view.items.some(o => !o.canon && o.phase === 'early')).toBe(true);
+        expect(view.items.some(o => o.phase === 'middle')).toBe(true);
+        expect(view.items.some(o => o.id === 'obs-059')).toBe(true);
+    });
+
+    test('unknown chronology uses id priority without inventing phase membership', () => {
+        const file = fixture();
+        file.raw.forEach(o => { o.tsSource = 'capture'; o.canon = false; });
+        const view = buildProfileEvidenceView(file, { maxTokens: 900, measure });
+        expect(view.items.every(o => o.phase === null)).toBe(true);
+        expect(view.items[0].id).toBe('obs-000');
+        expect(view.fit.omitted.unknown).toBeGreaterThan(0);
+        expect(view.fit.omitted.early).toBe(0);
+    });
+
+    test('sample sets go before receipts and claims', () => {
+        const file = fixture();
+        file.archivedRaw = file.raw;
+        file.raw = [];
+        file.consolidated = [{ id: 'con-1', category: 'trait', claim: 'Persistent habit', sources: file.archivedRaw.map(o => o.id) }];
+        const full = buildProfileEvidenceView(file);
+        const reduced = buildProfileEvidenceView(file, { maxTokens: measure(formatProfileEvidence(full)) - 1, measure });
+        expect(reduced.fit.samplesReduced).toBe(1);
+        expect(reduced.fit.lean).toBe(0);
+        expect(reduced.items).toHaveLength(1);
+    });
+
+    test('custom JSON projection is fitted without quote payloads', () => {
+        const file = fixture();
+        expect(JSON.stringify(growthDossierPromptEvidence(file))).not.toContain('receipt');
+        const format = view => JSON.stringify(view.items.map(o => ({ id: o.id, claim: o.claim })));
+        const view = buildProfileEvidenceView(file, { maxTokens: 700, measure, format });
+        expect(measure(format(view))).toBeLessThanOrEqual(700);
+        expect(view.items.some(o => o.canon)).toBe(true);
+    });
+});
+
+describe('complete Growth request fitting', () => {
+    const content = view => `Fixed context\n${view ? formatProfileEvidence(view) : ''}`;
+    test('disabled limit leaves the original view alone', async () => {
+        const result = await fitGrowthEvidenceRequest(fixture(), 'system', content);
+        expect(result.view.fit).toBeUndefined();
+        expect(result.content).toBe(content(buildProfileEvidenceView(fixture())));
+        expect(growthFitNotice(result.view.fit)).toBe('');
+    });
+
+    test('fits complete requests with asynchronous, non-additive token counting', async () => {
+        saveSettings({ contextLimit: 2200, maxTokens: 100 });
+        const counter = vi.spyOn(core, 'estimateTokens').mockImplementation(async text => measure(text) + (text ? 17 : 0));
+        const result = await fitGrowthEvidenceRequest(fixture(), 'system', content);
+        expect(await counter('system') + await counter(result.content)).toBeLessThanOrEqual(1880);
+        expect(result.view.fit.reduced).toBe(true);
+        expect(growthFitNotice(result.view.fit)).toContain('Fitted to the Knowledge model');
+    });
+
+    test('refuses impossible canon without trimming it', async () => {
+        saveSettings({ contextLimit: 300, maxTokens: 100 });
+        await expect(fitGrowthEvidenceRequest(fixture(), 'system', content)).rejects.toMatchObject({ _isInputBudgetError: true });
+    });
+
+    test('drops optional fixed context in order only when necessary', async () => {
+        saveSettings({ contextLimit: 2200, maxTokens: 100 });
+        const parts = ['chronicle', 'world state'];
+        const result = await fitGrowthEvidenceRequest(fixture(), 'system', view =>
+            parts.map(() => 'x'.repeat(10000)).join('') + content(view), { dropContext: () => parts.shift() });
+        expect(result.view.fit.contextDropped).toEqual(['chronicle', 'world state']);
+    });
+
+    test('chat switch during preparation cancels the request', async () => {
+        saveSettings({ contextLimit: 2200, maxTokens: 100 });
+        vi.spyOn(core, 'estimateTokens').mockImplementationOnce(async () => { bumpEpoch(); return 1; });
+        await expect(fitGrowthEvidenceRequest(fixture(), 'system', content)).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    test.each(['generate', 'psychoanalyze'])('%s sends a fitted request and reports the reduction', async kind => {
+        saveSettings({ apiUrl: 'https://example.test', modelName: 'test-model', contextLimit: 7000, maxTokens: 100 });
+        const file = fixture();
+        file.raw.forEach(o => { o.quote = o.quote.repeat(10); });
+        Object.assign(getEvidenceFile('Mara'), file);
+        const api = vi.fn(() => 'Complete prose.');
+        core.setFakeApi(api);
+        const onFit = vi.fn();
+        const output = kind === 'generate'
+            ? await generateProfile('Mara', file.raw, 'Never cut this canon.', onFit)
+            : await generatePsychoanalyzeProfile('Mara', file.raw, 'Historical baseline.',
+                `<world_state>${'w'.repeat(35000)}</world_state>\n<chronicle>${'c'.repeat(35000)}</chronicle>`, onFit);
+        expect(output).toBe('Complete prose.');
+        expect(api).toHaveBeenCalledTimes(1);
+        expect(api.mock.calls[0][0].requestDiagnostics.needed).toBeLessThanOrEqual(7000);
+        expect(api.mock.calls[0][0].userContent).toContain('Showing');
+        expect(onFit).toHaveBeenCalledWith(expect.objectContaining({ reduced: true }));
+        if (kind === 'generate') expect(api.mock.calls[0][0].userContent).toContain('Never cut this canon.');
+        else expect(onFit.mock.calls[0][0].contextDropped).toEqual(['chronicle', 'world state']);
+    });
+});

@@ -18,6 +18,7 @@ import { captureScope, scopeStillCurrent } from '../core/scope.js';
 import { estimateTokens } from '../core/context.js';
 import { isModulePausedForCurrentScope } from '../core/schema_status.js';
 import { draftGrowthDossier, growthDossierEvidence, extractGrowthDossierLines } from './growth_dossier.js';
+import { growthFitNotice } from './growth_view_budget.js';
 import { appendGrowthApprovalToBook, readGrowthHistoryContainer } from './growth_history.js';
 import { growthEchoStatus } from './growth_lineage.js';
 import { beginStoreTransaction, withStoreLock } from './store.js';
@@ -1662,7 +1663,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             state.activeItemId = item.id;
             state.activeSubTab = 'staging';
             renderNpcsSubTab();
-            setStatus(modal, 'Dossier lines staged. Close this window to review, then Accept & Write or Dismiss. Nothing written yet.', 'success', 0);
+            setStatus(modal, ['Dossier lines staged. Close this window to review, then Accept & Write or Dismiss. Nothing written yet.', growthFitNotice(draft.inputFit)].filter(Boolean).join(' '), 'success', 0);
         } catch (err) {
             if (scopeStillCurrent(scope).ok && modal.isConnected) setStatus(modal, `Draft failed: ${err.message}`, 'error', 0);
         } finally {
@@ -1762,7 +1763,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             flash('Generating psychoanalytic portrait…', 'info');
 
             const { runPsychoanalyzeProfile, looksTruncated } = await import('./growth.js');
-            const { portrait } = await runPsychoanalyzeProfile(name);
+            const { portrait, inputFit } = await runPsychoanalyzeProfile(name);
 
             // Prepend a self-documenting header so a saved profile (copied to
             // notepad) records when it was generated and how much evidence it
@@ -1798,7 +1799,8 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
                 }
             });
 
-            flash('Psychoanalytic portrait generated.', 'success');
+            const fitNotice = growthFitNotice(inputFit);
+            setStatus(modal, ['Psychoanalytic portrait generated.', fitNotice].filter(Boolean).join(' '), 'success', fitNotice ? 0 : 3000);
             // Scroll to the new section — plain jump under reduced motion
             // (a11y plan §4.5: gate JS-driven movement, not the scroll
             // itself, so the section still becomes visible).
@@ -1970,7 +1972,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             setControlBusy(btn, true); btn.textContent = '⏳ Generating…';
             flash('Generating profile from existing evidence…', 'info');
             const { regenerateProfile, looksTruncated } = await import('./growth.js');
-            const { observations, profile: newProfile } = await regenerateProfile(name);
+            const { observations, profile: newProfile, inputFit } = await regenerateProfile(name);
             const truncated = looksTruncated(newProfile);
             const { getUserOverrides } = await import('./evidence.js');
             const overrides = getUserOverrides(name);
@@ -1989,7 +1991,8 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
                 contentEl.innerHTML = renderGrowthProfileContent(name, observations, newProfile, '', truncated, null, null, overrides);
                 wireGrowthProfileEvents(modal, name, newProfile, triggerBtn);
             }
-            flash('Profile generated from existing evidence.', 'success');
+            const fitNotice = growthFitNotice(inputFit);
+            setStatus(modal, ['Profile generated from existing evidence.', fitNotice].filter(Boolean).join(' '), 'success', fitNotice ? 0 : 3000);
         } catch (err) {
             flash(`Generation failed: ${err.message}`, 'error');
             setControlBusy(btn, false); btn.innerHTML = '<span aria-hidden="true">📝</span> Generate Profile';

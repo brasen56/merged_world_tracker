@@ -233,6 +233,28 @@ describe('headless drafting service', () => {
         await expect(draftGrowthDossier('Mara', { profile: '' })).rejects.toThrow('Generate a Growth profile');
         expect(requests).toHaveLength(0);
     });
+    test('fits the quote-free draft projection but validates against all evidence', async () => {
+        saveSettings({ contextLimit: 5000, maxTokens: 100 });
+        const file = getEvidenceFile('Mara');
+        file.raw = Array.from({ length: 100 }, (_, i) => ({ id: `obs-${i}`, category: 'values',
+            claim: `Behavior ${i} ${'support '.repeat(30)}`, quote: 'SECRET RECEIPT',
+            ts: 1000 + i * 100, tsSource: 'message', verified: true }));
+        const before = structuredClone(file);
+        const p = proposal();
+        p.personality = 'Owns mistakes. Trusts slowly.';
+        Object.assign(p.changes[0], { after: 'Owns mistakes.', action: 'edit', evidenceIds: ['obs-1'] });
+        setFakeApi(request => { requests.push(request); return JSON.stringify(p); });
+        const result = await draftGrowthDossier('Mara');
+        expect(result.ok).toBe(true);
+        expect(result.inputFit.reduced).toBe(true);
+        const input = JSON.parse(requests[0].userContent);
+        expect(input.evidence.length).toBeLessThan(100);
+        expect(input.evidenceOmissions).toContain('Showing');
+        expect(requests[0].userContent).not.toContain('SECRET RECEIPT');
+        expect(requests[0].requestDiagnostics.needed).toBeLessThanOrEqual(5000);
+        expect(file).toEqual(before);
+        expect(result.proposal.changes[0].evidenceIds).toEqual(['obs-1']);
+    });
     test('one request, quote-free evidence and limits, no persistent writes', async () => {
         const file = getEvidenceFile('Mara');
         file.raw.push({ ...evidence[0], category: 'values', quote: 'SECRET RECEIPT', canon: true });

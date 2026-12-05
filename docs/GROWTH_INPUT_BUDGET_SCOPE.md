@@ -714,3 +714,13 @@ Orientation by file (line numbers as of 2026-12-04, v2.20.1):
 - Tests: `test/growth_timeline.test.js`, `test/evidence.test.js`,
   `test/auto_consolidation.test.js`, `test/growth_dossier.test.js`, plus a
   new `test/growth_input_budget.test.js` and `test/growth_merge.test.js`.
+
+
+Host QA for Phase A:
+
+Derek: refused before sending, as designed; fitting is Part B ({"module":"knowledge","mode":"local","ok":false,"errorClass":"_isInputBudgetError","requestDiagnostics":{"contextLimit":32768,"outputReserve":8000,"margin":3277,"inputAllowance":21491,"inputEstimate":81784,"needed":93061,"guardRan":true},"retries":0,"status":null,"durationMs":0,"usage":null})
+
+Ranger: refused before sending. ({"module":"knowledge","mode":"local","ok":false,"errorClass":"_isInputBudgetError","requestDiagnostics":{"contextLimit":32768,"outputReserve":8000,"margin":3277,"inputAllowance":21491,"inputEstimate":22298,"needed":33575,"guardRan":true},"retries":0,"status":null,"durationMs":0,"usage":null})
+
+Tavis: Sent. (contextLimit 32,768 · outputReserve 8,000 · margin 3,277 · inputAllowance 21,491 · inputEstimate 5,801 · needed 17,078 · guardRan true)
+
