@@ -11,11 +11,20 @@ export function knowledgeInputAllowance(settings) {
         inputAllowance: Math.max(0, contextLimit - outputReserve - margin) };
 }
 
+async function measurePromptPart(text, measure) {
+    try {
+        const count = await measure(text);
+        if (Number.isFinite(count) && count >= 0) return count;
+    } catch { /* Tokenizer availability must not block Knowledge requests. */ }
+    // Match core/context.js's character-based fallback, including empty input.
+    return typeof text === 'string' ? Math.ceil(text.length / 4.5) : 0;
+}
+
 export async function measureKnowledgeInput(systemPrompt, userContent, settings, measure) {
     const budget = knowledgeInputAllowance(settings);
     // Host tokenizers can be asynchronous. Measure each complete prompt part
     // once, never per evidence item, and retain the estimate when disabled.
-    const inputEstimate = await measure(systemPrompt) + await measure(userContent);
+    const inputEstimate = await measurePromptPart(systemPrompt, measure) + await measurePromptPart(userContent, measure);
     return { ...budget, inputEstimate,
         needed: inputEstimate + budget.outputReserve + budget.margin,
         guardRan: budget.contextLimit > 0 };

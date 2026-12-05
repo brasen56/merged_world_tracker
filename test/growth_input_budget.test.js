@@ -5,9 +5,12 @@ import { ktFetchFromApi } from '../knowledge/lorebook.js';
 import { getLastApiCall } from '../core/diagnostics.js';
 import { fetchFromApi, fetchViaConnectionProfile } from '../core/api.js';
 import { knowledgeInputAllowance, measureKnowledgeInput, addKnowledgeOverflowHint } from '../knowledge/input_budget.js';
+import { bumpEpoch, _resetEpoch } from '../core/scope.js';
+import { estimateTokens as hostEstimateTokens } from '../core/context.js';
 
 beforeEach(() => {
     core.resetCoreStubs();
+    _resetEpoch();
     vi.restoreAllMocks();
     vi.stubGlobal('SillyTavern', { getContext: () => ({ extensionSettings: {} }) });
 });
@@ -65,6 +68,63 @@ describe('Knowledge input guard', () => {
         expect(await ktFetchFromApi('', 'x'.repeat(400000))).toBe('ok');
     });
 
+    test.each([0, 100])('a chat switch during deferred counting cancels before budget checks or dispatch (limit %s)', async contextLimit => {
+        saveSettings({ contextLimit, maxTokens: 50 });
+        let finishCounting;
+        vi.spyOn(core, 'estimateTokens').mockImplementationOnce(() => new Promise(resolve => { finishCounting = resolve; }));
+        const resolveApi = vi.spyOn(core, 'resolveApiCall');
+        const fetchFn = vi.fn();
+        core.setFakeApi(fetchFn);
+        // No caller signal: the request must protect its own preparation await.
+        const pending = ktFetchFromApi('system', 'user');
+        bumpEpoch();
+        finishCounting(1000);
+        const error = await pending.catch(e => e);
+        expect(core.isCancellation(error)).toBe(true);
+        expect(resolveApi).not.toHaveBeenCalled();
+        expect(fetchFn).not.toHaveBeenCalled();
+    });
+
+    test('identity drift without an epoch bump cancels deferred counting', async () => {
+        const context = { chatId: 'old-chat', extensionSettings: {} };
+        vi.stubGlobal('SillyTavern', { getContext: () => context });
+        let finishCounting;
+        vi.spyOn(core, 'estimateTokens').mockImplementationOnce(() => new Promise(resolve => { finishCounting = resolve; }));
+        const resolveApi = vi.spyOn(core, 'resolveApiCall');
+        const fetchFn = vi.fn();
+        core.setFakeApi(fetchFn);
+        const pending = ktFetchFromApi('system', 'user');
+        context.chatId = 'new-chat';
+        finishCounting(1);
+        expect(core.isCancellation(await pending.catch(e => e))).toBe(true);
+        expect(resolveApi).not.toHaveBeenCalled();
+        expect(fetchFn).not.toHaveBeenCalled();
+    });
+
+    test.each([0, 100])('rejecting host tokenizers fall back and allow dispatch (limit %s)', async contextLimit => {
+        saveSettings({ contextLimit, maxTokens: 50 });
+        const getTokenCount = vi.fn(async () => { throw new Error('Tokenizer unavailable'); });
+        vi.stubGlobal('window', {});
+        vi.stubGlobal('SillyTavern', { getContext: () => ({ getTokenCount, extensionSettings: {} }) });
+        vi.spyOn(core, 'estimateTokens').mockImplementation(hostEstimateTokens);
+        const fetchFn = vi.fn(() => 'ok');
+        core.setFakeApi(fetchFn);
+        expect(await ktFetchFromApi('s'.repeat(9), 'u'.repeat(14))).toBe('ok');
+        expect(getTokenCount.mock.calls).toEqual([['s'.repeat(9)], ['u'.repeat(14)]]);
+        expect(fetchFn).toHaveBeenCalledWith(expect.objectContaining({
+            requestDiagnostics: expect.objectContaining({ inputEstimate: 6, guardRan: contextLimit > 0 }),
+        }));
+    });
+
+    test('fallback estimates still refuse oversized requests when the guard is enabled', async () => {
+        saveSettings({ contextLimit: 100, maxTokens: 50 });
+        vi.spyOn(core, 'estimateTokens').mockRejectedValue(new Error('Tokenizer unavailable'));
+        const resolveApi = vi.spyOn(core, 'resolveApiCall');
+        await expect(ktFetchFromApi('s'.repeat(450), 'u'.repeat(450)))
+            .rejects.toMatchObject({ _isInputBudgetError: true, inputEstimate: 200, needed: 260 });
+        expect(resolveApi).not.toHaveBeenCalled();
+    });
+
     test('uses a manual limit only, with finite nonnegative settings and transport reserve fallback', () => {
         expect(knowledgeInputAllowance({ contextLimit: 32768, maxTokens: 8000 })).toEqual({
             contextLimit: 32768, outputReserve: 8000, margin: 3277, inputAllowance: 21491,
@@ -80,6 +140,25 @@ describe('Knowledge input guard', () => {
         expect(await measureKnowledgeInput('abc', 'defg', { contextLimit: 100, maxTokens: 50 }, measure))
             .toMatchObject({ inputEstimate: 7, needed: 67, guardRan: true });
         expect(measure.mock.calls).toEqual([['abc'], ['defg']]);
+    });
+
+    test.each([NaN, Infinity, -Infinity, -1, undefined, null, '12', {}])('invalid resolved token count %s uses a per-part fallback', async invalid => {
+        const measure = vi.fn().mockResolvedValueOnce(invalid).mockResolvedValueOnce(7);
+        expect(await measureKnowledgeInput('1234567890', 'user', { contextLimit: 100, maxTokens: 50 }, measure))
+            .toMatchObject({ inputEstimate: 10, needed: 70 });
+        expect(measure.mock.calls).toEqual([['1234567890'], ['user']]);
+    });
+
+    test('synchronous tokenizer failures fall back for each part', async () => {
+        const measure = vi.fn(() => { throw new Error('Tokenizer unavailable'); });
+        expect(await measureKnowledgeInput('1234567890', '', { contextLimit: 0, maxTokens: 50 }, measure))
+            .toMatchObject({ inputEstimate: 3, needed: 53, guardRan: false });
+    });
+
+    test('valid zero and fractional counts are retained', async () => {
+        const measure = vi.fn().mockResolvedValueOnce(0).mockResolvedValueOnce(1.5);
+        expect(await measureKnowledgeInput('system', 'user', { contextLimit: 0, maxTokens: 50 }, measure))
+            .toMatchObject({ inputEstimate: 1.5, needed: 51.5 });
     });
 
     test('adds an advisory overflow hint only when disabled, preserving error identity', async () => {

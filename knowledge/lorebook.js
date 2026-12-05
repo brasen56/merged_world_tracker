@@ -42,6 +42,7 @@ import { validateHistoryRecords } from '../schema/secondary.js';
 import { recordSchemaEvent, schemaEventForSeverity } from '../core/schema_status.js';
 import { recordApiCall } from '../core/diagnostics.js';
 import { measureKnowledgeInput, assertKnowledgeInputBudget, addKnowledgeOverflowHint } from './input_budget.js';
+import { captureScope, scopeStillCurrent } from '../core/scope.js';
 
 // ─── World-info import (side-effect) ────────────────────────────────────────
 
@@ -376,11 +377,12 @@ export function getRecentMessages(count = 50) {
 // ─── API fetch (delegates to shared core) ────────────────────────────────────
 
 export async function ktFetchFromApi(systemPrompt, userContent, { retries = 1, trigger = null, signal = null } = {}) {
+    const scope = captureScope();
     const settings = getSettings();
     const requestDiagnostics = await measureKnowledgeInput(systemPrompt, userContent, settings, estimateTokens);
-    // Token counting may yield. Honor a Cancel clicked during that await
-    // before handing an already-aborted signal to a transport.
-    if (signal?.aborted) {
+    // Counting precedes coordinator registration, so a chat switch cannot yet
+    // cancel a queued job. Guard preparation even without a caller signal.
+    if (signal?.aborted || !scopeStillCurrent(scope).ok) {
         const error = new Error('The Knowledge request was cancelled.');
         error.name = 'AbortError';
         throw error;
