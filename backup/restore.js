@@ -79,8 +79,11 @@ function mergeNamedFiles(current, incoming, mergeFile) {
     const result = cloneBackupData(objectOrEmpty(current));
     for (const [name, file] of Object.entries(objectOrEmpty(incoming))) {
         if (!Object.prototype.hasOwnProperty.call(result, name)) {
-            result[name] = cloneBackupData(file);
+            const merged = mergeFile(undefined, file, name);
+            result[name] = merged.data;
             summary.added++;
+            summary.conflicts += merged.summary.conflicts;
+            summary.skipped.push(...merged.summary.skipped);
             continue;
         }
         const merged = mergeFile(result[name], file, name);
@@ -93,11 +96,36 @@ function mergeNamedFiles(current, incoming, mergeFile) {
     return { data: result, summary };
 }
 
+/** Current claims win; every nested undo id reserves its entire claim tree. */
+function mergeConsolidated(current, incoming, label) {
+    const summary = emptySummary();
+    const result = Array.isArray(current) ? current.map(item => cloneBackupData(item)) : [];
+    const idsOf = record => [String(record.id), ...(record.mergedFrom || []).flatMap(idsOf)];
+    const occupied = new Set(result.flatMap(idsOf));
+    for (const record of Array.isArray(incoming) ? incoming : []) {
+        const ids = idsOf(record);
+        const overlap = [...new Set(ids.filter(id => occupied.has(id)))];
+        if (overlap.length) {
+            summary.conflicts++;
+            summary.updated++;
+            addSkip(summary, record.id, `${label} overlaps a retained claim or its merge history (${overlap.join(', ')}); current record was preserved and incoming claim was skipped.`);
+            continue;
+        }
+        ids.forEach(id => occupied.add(id));
+        result.push(cloneBackupData(record));
+        summary.added++;
+    }
+    return { data: result, summary };
+}
+
 function mergeEvidenceFile(current, incoming, name) {
     const summary = emptySummary();
-    const result = { ...cloneBackupData(objectOrEmpty(current)), npc: current?.npc || incoming?.npc || name };
+    const result = { ...cloneBackupData(objectOrEmpty(current ?? incoming)), npc: current?.npc || incoming?.npc || name };
     for (const tier of ['raw', 'consolidated', 'archivedRaw']) {
-        const merged = mergeUnique(result[tier], incoming?.[tier], 'id', `${name}.${tier} observation`);
+        const label = `${name}.${tier} observation`;
+        const merged = tier === 'consolidated'
+            ? mergeConsolidated(current?.[tier], incoming?.[tier], label)
+            : mergeUnique(current?.[tier], incoming?.[tier], 'id', label);
         result[tier] = merged.data;
         summary.added += merged.summary.added;
         summary.updated += merged.summary.updated;

@@ -1,6 +1,7 @@
 # Growth model inputs that fit the model: input budget and claim merging — scope
 
-**Status:** Parts A and B implemented, 2026-12-04; Part C remains scoped only.
+**Status:** Parts A and B implemented, 2026-12-04; Part C implemented, 2026-12-05,
+with live-backend merge QA still pending (§9).
 Part A uses manual context configuration, a 10% margin, a live input-allowance
 display, and advisory backend-overflow hints (§10.1, §10.6, §10.7). Automated
 coverage is in `test/growth_input_budget.test.js`,
@@ -749,6 +750,33 @@ is the smallest safe change.
   skipping unsent originals with equal timestamps. At context limit 0 the
   existing selection remains unchanged.
 - Batching cannot combine claims across calls; Part C remains separate work.
+
+### Phase 4 implementation notes (2026-12-05)
+
+- The §6.8 host measurement establishes the prerequisite. `knowledge/growth_merge.js`
+  implements a manual, review-first pass, one category at a time. Deterministic
+  word-overlap neighborhoods preserve short words/negation and only organize
+  fitted input batches; they never authorize a merge. Split inputs explicitly
+  warn that duplicates across batches may remain. A minimum two-claim batch
+  that cannot fit refuses before sending.
+- The Growth window shows original texts/spans, union distinct-message count,
+  proposed wording/confidence, and explicit accept/reject controls (reject by
+  default). No proposal writes evidence. Approval checks scope, full-record
+  snapshots, category, edited/canon status, and disjoint presented ids again.
+  Valid approved groups land in one checked commit; stale groups are skipped.
+- `mergedFrom` stores complete originals recursively; Unmerge restores one
+  level exactly, while Expand restores the source union and discards history.
+  New ids scan nested history; NPC merges rewrite nested ids/sources; raw
+  deletion cleans nested back-references. Existing backup merge already deep
+  clones whole records and needs no format change. Malformed/cyclic/over-deep
+  history is quarantined by the evidence schema; writers refuse a merge that
+  would exceed the safe depth rather than lose originals to quarantine.
+- Consolidated edits now save through `updateConsolidated` in the Growth UI
+  and stamp `editedAt`; edited claims are excluded from subsequent proposals.
+  No archive stubbing/keep-in-full implementation is present to rerun here.
+- Automated coverage: `test/growth_merge.test.js` and
+  `test/growth_merge_ui.test.js`. Live-model spot checks, nested Unmerge host
+  checks, before/after counts, and profile comparisons remain release gates.
 
 Orientation by file (line numbers as of 2026-12-04, v2.20.1):
 

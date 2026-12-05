@@ -340,7 +340,9 @@ export function checkObservation(record, label) {
     return null;
 }
 
-export function checkConsolidated(record) {
+export function checkConsolidated(record, ancestors = new Set(), depth = 0) {
+    // A depth bound also protects walkers from damaged/cyclic imported history.
+    if (depth > 50 || ancestors.has(record)) return { code: 'consolidated-invalid-history', message: 'Consolidated merge history is cyclic or too deep.' };
     if (!isObject(record)) return { code: 'consolidated-not-object', message: 'Consolidated observation must be an object.' };
     if (!isNonEmptyString(record.id)) return { code: 'consolidated-missing-id', message: 'Consolidated observation id must be a non-empty string.' };
     if (!isNonEmptyString(record.claim)) return { code: 'consolidated-missing-claim', message: 'Consolidated claim must be a non-empty string.' };
@@ -348,10 +350,18 @@ export function checkConsolidated(record) {
         || record.sources.some(source => !isNonEmptyString(source)))) {
         return { code: 'consolidated-invalid-sources', message: 'Consolidated sources must be string ids.' };
     }
+    if (record.mergedFrom !== undefined) {
+        const seen = new Set(ancestors).add(record);
+        if (!Array.isArray(record.mergedFrom) || record.mergedFrom.length < 2
+            || new Set(record.mergedFrom.map(c => c?.id)).size !== record.mergedFrom.length
+            || record.mergedFrom.some(c => !Array.isArray(c?.sources) || checkConsolidated(c, seen, depth + 1))) {
+            return { code: 'consolidated-invalid-history', message: 'Consolidated merge history must contain valid original claims with sources.' };
+        }
+    }
     return null;
 }
 
-// A registry/state-registry record's load-bearing field is `uid`. A null uid
+// A registry/state-registry record's load-bearing field is `uid`.
 // is an intentional orphan (the destination entry was deleted but the name is
 // retained); a negative or fractional uid is never valid live state.
 // `profileUid` (design §6.7) is parallel: absent (never linked), null

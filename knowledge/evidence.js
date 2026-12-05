@@ -28,7 +28,7 @@
 
 import { getChatMeta, persistChatMeta, preserveQuarantinedRecords, getChat, sendDateToMs, record } from '../core/index.js';
 import { GROWTH_EVIDENCE_KEY } from './state.js';
-import { knowledgeEvidenceSchema } from './schema.js';
+import { knowledgeEvidenceSchema, checkConsolidated } from './schema.js';
 import { fingerprintValue } from '../core/quarantine.js';
 import { clonePlainData } from '../core/schema.js';
 import { getReceiptIdentity } from '../core/message_identity.js';
@@ -438,6 +438,7 @@ export function mergeEvidenceFiles(keepName, mergeName, tag) {
             ...obs,
             id: rewrite(obs.id),
             sources: Array.isArray(obs.sources) ? obs.sources.map(rewrite) : obs.sources,
+            ...(Array.isArray(obs.mergedFrom) ? { mergedFrom: obs.mergedFrom.map(remapConsolidated) } : {}),
         }
         : obs);
 
@@ -629,7 +630,7 @@ function obsIdSequence(file, tier) {
     const prefix = tier === 'consolidated' ? 'con-' : 'obs-';
     const scan = tier === 'raw'
         ? [...(file.raw || []), ...(file.archivedRaw || [])]
-        : (file.consolidated || []);
+        : [...walkConsolidated(file.consolidated)];
     let max = 0;
     for (const entry of scan) {
         const seq = obsSeq(entry.id);
@@ -867,7 +868,7 @@ export function deleteRawObservation(name, id) {
     if (file.raw.length === before) return false;
 
     // Clean up dangling back-references in consolidated entries.
-    for (const con of (file.consolidated || [])) {
+    for (const con of walkConsolidated(file.consolidated)) {
         if (Array.isArray(con.sources)) {
             con.sources = con.sources.filter(s => s !== id);
         }
@@ -1300,15 +1301,87 @@ export function removeRepeatedClaims(name) {
  * @param {string} name — NPC name
  * @param {string} id — consolidated entry id (e.g. "con-1")
  * @param {{claim?:string, category?:string}} patch
- * @returns {boolean} true if updated
+ * @returns {boolean} true if saved or unchanged
  */
 export function updateConsolidated(name, id, patch) {
     const file = getEvidenceFile(name, false);
     if (!file) return false;
     const con = (file.consolidated || []).find(c => c.id === id);
     if (!con) return false;
-    if (patch.claim != null) con.claim = String(patch.claim).trim();
-    if (patch.category != null) con.category = validCategory(patch.category);
+    const claim = patch.claim != null ? String(patch.claim).trim() : con.claim;
+    const category = patch.category != null ? validCategory(patch.category) : con.category;
+    if (claim === con.claim && category === con.category) return true;
+    con.claim = claim;
+    con.category = category;
+    con.editedAt = Date.now();
+    return touch(file).ok;
+}
+
+/** Include undo history whenever walking claim ids or source references. */
+function* walkConsolidated(claims = []) {
+    for (const claim of claims || []) {
+        yield claim;
+        if (Array.isArray(claim.mergedFrom)) yield* walkConsolidated(claim.mergedFrom);
+    }
+}
+
+/** Validate independently; one malformed or stale group cannot discard its siblings. */
+export function validateClaimMerges(file, groups, snapshot) {
+    const presented = new Map((snapshot || []).map(c => [c.id, c]));
+    const live = new Map((file?.consolidated || []).map(c => [c.id, c]));
+    const used = new Set();
+    const valid = [];
+    for (const group of Array.isArray(groups) ? groups : []) {
+        if (!Array.isArray(group?.ids) || group.ids.length < 2
+            || new Set(group.ids).size !== group.ids.length
+            || typeof group.claim !== 'string' || !group.claim.trim()
+            || !['low', 'medium', 'high'].includes(group.confidence)) continue;
+        const originals = group.ids.map(id => live.get(id));
+        if (group.ids.some((id, i) => used.has(id) || !presented.has(id) || !originals[i]
+            || originals[i].editedAt != null || originals[i].canon
+            || fingerprintValue(originals[i]) !== fingerprintValue(presented.get(id)))
+            || originals.some(c => c.category !== originals[0].category)) continue;
+        group.ids.forEach(id => used.add(id));
+        valid.push({ ids: [...group.ids], claim: group.claim.trim(), confidence: group.confidence });
+    }
+    return valid;
+}
+
+/** Apply approved groups in one checked commit, rechecking the presented records. */
+export function applyClaimMerges(name, groups, snapshot) {
+    const file = getEvidenceFile(name, false);
+    const valid = validateClaimMerges(file, groups, snapshot);
+    if (!valid.length) return { ok: true, mergedCount: 0, createdCount: 0 };
+    const nextId = obsIdSequence(file, 'consolidated');
+    const removed = new Set();
+    const merged = valid.map(group => {
+        const originals = group.ids.map(id => file.consolidated.find(c => c.id === id));
+        group.ids.forEach(id => removed.add(id));
+        const times = key => originals.map(c => c[key]).filter(Number.isFinite);
+        const first = times('firstSeen');
+        const last = times('lastSeen');
+        return { id: nextId(), category: originals[0].category, claim: group.claim,
+            confidence: group.confidence, sources: [...new Set(originals.flatMap(c => c.sources || []))],
+            firstSeen: first.length ? Math.min(...first) : null,
+            lastSeen: last.length ? Math.max(...last) : null,
+            mergedFrom: clonePlainData(originals), mergedAt: Date.now() };
+    });
+    // Never let schema quarantine of an over-deep merge remove its originals.
+    if (merged.some(c => checkConsolidated(c))) return { ok: false, mergedCount: 0, createdCount: 0, reason: 'Merge history would exceed the safe depth.' };
+    file.consolidated = [...file.consolidated.filter(c => !removed.has(c.id)), ...merged];
+    const saved = touch(file);
+    return saved.ok ? { ok: true, mergedCount: removed.size, createdCount: merged.length }
+        : { ok: false, mergedCount: 0, createdCount: 0, reason: saved.reason };
+}
+
+/** Undo exactly one merge level. Refuse rather than overwrite a colliding id. */
+export function unmergeConsolidated(name, id) {
+    const file = getEvidenceFile(name, false);
+    const claim = file?.consolidated?.find(c => c.id === id);
+    if (!Array.isArray(claim?.mergedFrom) || claim.mergedFrom.length < 2) return false;
+    const occupied = new Set(file.consolidated.filter(c => c.id !== id).map(c => c.id));
+    if (claim.mergedFrom.some(c => occupied.has(c.id))) return false;
+    file.consolidated = file.consolidated.flatMap(c => c.id === id ? clonePlainData(claim.mergedFrom) : [c]);
     return touch(file).ok;
 }
 
@@ -1473,6 +1546,8 @@ export function getEvidenceForProfile(name) {
             canon: false,
             sources: con.sources || [],
             id: con.id,
+            editedAt: con.editedAt,
+            merged: Array.isArray(con.mergedFrom),
         });
     }
 

@@ -1,0 +1,221 @@
+import { beforeEach, afterEach, expect, test, vi } from 'vitest';
+import * as core from './stubs/core.js';
+import { getEvidenceFile, saveEvidenceMap, applyClaimMerges, unmergeConsolidated,
+    updateConsolidated, nextObsId, expandConsolidated, mergeEvidenceFiles, deleteRawObservation,
+    validateClaimMerges } from '../knowledge/evidence.js';
+import { checkConsolidated, knowledgeEvidenceSchema } from '../knowledge/schema.js';
+import { buildProfileEvidenceView } from '../knowledge/growth_timeline.js';
+import { proposeClaimMerges, approveClaimMerges, clusterMergeClaims } from '../knowledge/growth_merge.js';
+import { saveSettings } from '../knowledge/settings.js';
+import { _clearCacheForTests, _setCacheForTests } from '../knowledge/store.js';
+import { state } from '../knowledge/state.js';
+import { bumpEpoch } from '../core/scope.js';
+import { buildBackupEnvelope } from '../backup/data.js';
+import { planRestore } from '../backup/restore.js';
+
+const claim = (n, extra = {}) => ({ id: `con-${String(n).padStart(3, '0')}`, category: 'trait',
+    claim: `Keeps watch ${n}`, sources: [`obs-${n}`], firstSeen: n, lastSeen: n, confidence: 'medium', ...extra });
+const group = (ids = ['con-001', 'con-002'], extra = {}) => ({ ids, claim: 'Keeps watch even when tired', confidence: 'high', ...extra });
+function seed(name = 'Mara', claims = [claim(1), claim(2), claim(3)]) {
+    const file = getEvidenceFile(name);
+    file.consolidated = claims;
+    file.archivedRaw = Array.from({ length: 8 }, (_, i) => ({ id: `obs-${i + 1}`, category: 'trait', claim: 'Watches',
+        quote: `watch ${i}`, ts: 1000 + i, tsSource: 'message', msgKey: `message-${i}` }));
+    expect(saveEvidenceMap().ok).toBe(true);
+    return structuredClone(getEvidenceFile(name));
+}
+beforeEach(() => {
+    core.resetCoreStubs();
+    _clearCacheForTests();
+    saveSettings({ scope: 'global', apiUrl: 'https://example.test', modelName: 'test', contextLimit: 0 });
+    _setCacheForTests('Knowledge Tracker', { registry: { Mara: { uid: 7, type: 'major' } } });
+    state.consolidationInFlight.clear();
+});
+afterEach(() => { vi.restoreAllMocks(); _clearCacheForTests(); });
+
+test('union chronology, nested undo, exact originals, and reserved history ids', () => {
+    const initial = seed();
+    expect(applyClaimMerges('Mara', [group()], initial.consolidated)).toMatchObject({ mergedCount: 2, createdCount: 1 });
+    let file = getEvidenceFile('Mara');
+    const merged = structuredClone(file.consolidated.find(c => c.mergedFrom));
+    expect(merged.sources).toEqual(['obs-1', 'obs-2']);
+    expect([merged.firstSeen, merged.lastSeen]).toEqual([1, 2]);
+    const view = buildProfileEvidenceView(file, { maxTimestampShare: 1 });
+    expect(view.items.find(c => c.id === merged.id)).toMatchObject({ position: 0, lastPosition: 50, sourceMessages: 2,
+        spread: { early: 1, middle: 1, late: 0 } });
+    expect(applyClaimMerges('Mara', [group([merged.id, 'con-003'])], structuredClone(file.consolidated)).ok).toBe(true);
+    file = getEvidenceFile('Mara');
+    expect(unmergeConsolidated('Mara', file.consolidated[0].id)).toBe(true);
+    expect(getEvidenceFile('Mara').consolidated.find(c => c.id === merged.id)).toEqual(merged);
+    expect(unmergeConsolidated('Mara', merged.id)).toBe(true);
+    expect(getEvidenceFile('Mara').consolidated).toEqual([initial.consolidated[0], initial.consolidated[1], initial.consolidated[2]]);
+    const history = seed('Other', [claim(2, { mergedFrom: [claim(90), claim(91)] })]);
+    expect(nextObsId(history, 'consolidated')).toBe('con-092');
+});
+
+test.each([
+    ['one id', group(['con-001'])], ['repeated id', group(['con-001', 'con-001'])],
+    ['unknown', group(['con-001', 'missing'])], ['empty text', group(undefined, { claim: ' ' })],
+    ['invalid confidence', group(undefined, { confidence: 'certain' })],
+])('invalid %s group is dropped independently', (_label, invalid) => {
+    const initial = seed();
+    expect(applyClaimMerges('Mara', [invalid, group()], initial.consolidated)).toMatchObject({ mergedCount: 2, createdCount: 1 });
+});
+
+test('unpresented, cross-category, edited, changed, canon and overlapping groups are excluded', () => {
+    const file = { consolidated: [claim(1), claim(2), claim(3), claim(4)] };
+    const snapshot = structuredClone(file.consolidated);
+    expect(validateClaimMerges(file, [group(), group(['con-002', 'con-003'])], snapshot)).toHaveLength(1);
+    expect(validateClaimMerges(file, [group()], snapshot.slice(1))).toHaveLength(0);
+    for (const patch of [{ category: 'speech' }, { editedAt: 1 }, { claim: 'Changed' }, { sources: ['other'] }, { canon: true }]) {
+        file.consolidated[0] = { ...claim(1), ...patch };
+        expect(validateClaimMerges(file, [group()], snapshot)).toHaveLength(0);
+    }
+    seed();
+    expect(updateConsolidated('Mara', 'con-001', { claim: 'Hand edited' })).toBe(true);
+    expect(getEvidenceFile('Mara').consolidated[0].editedAt).toBeTypeOf('number');
+});
+
+test('Expand restores union; NPC merge rewrites all nested ids and sources', () => {
+    const initial = seed();
+    applyClaimMerges('Mara', [group()], initial.consolidated);
+    seed('Keep', []);
+    expect(mergeEvidenceFiles('Keep', 'Mara', 'tag').ok).toBe(true);
+    const merged = getEvidenceFile('Keep').consolidated.find(c => c.mergedFrom);
+    expect(merged.mergedFrom[0]).toMatchObject({ id: 'tag::con-001', sources: ['tag::obs-1'] });
+    expect(expandConsolidated('Keep', merged.id)).toBe(true);
+    expect(getEvidenceFile('Keep').raw.map(o => o.id)).toEqual(['tag::obs-1', 'tag::obs-2']);
+});
+
+test('normalized no-op edits preserve eligibility, metadata, and existing edit timestamps', () => {
+    const initial = seed();
+    for (const patch of [{}, { claim: `  ${initial.consolidated[0].claim}  ` },
+        { category: 'trait' }, { category: 'unknown' }]) {
+        expect(updateConsolidated('Mara', 'con-001', patch)).toBe(true);
+        expect(getEvidenceFile('Mara')).toEqual(initial);
+        expect(validateClaimMerges(getEvidenceFile('Mara'), [group()], initial.consolidated)).toHaveLength(1);
+    }
+    expect(updateConsolidated('Mara', 'con-001', { category: 'speech' })).toBe(true);
+    const edited = structuredClone(getEvidenceFile('Mara'));
+    expect(edited.consolidated[0]).toMatchObject({ category: 'speech', editedAt: expect.any(Number) });
+    expect(updateConsolidated('Mara', 'con-001', { category: 'speech' })).toBe(true);
+    expect(getEvidenceFile('Mara')).toEqual(edited);
+    expect(updateConsolidated('Mara', 'missing', {})).toBe(false);
+});
+
+test('raw deletion removes references from nested undo history', () => {
+    const initial = seed();
+    applyClaimMerges('Mara', [group()], initial.consolidated);
+    const file = getEvidenceFile('Mara');
+    file.raw.push(file.archivedRaw.shift());
+    saveEvidenceMap();
+    expect(deleteRawObservation('Mara', 'obs-1')).toBe(true);
+    const merged = getEvidenceFile('Mara').consolidated.find(c => c.mergedFrom);
+    expect(merged.sources).toEqual(['obs-2']);
+    expect(merged.mergedFrom[0].sources).toEqual([]);
+});
+
+test('damaged merge history is quarantined, not trusted', () => {
+    const damaged = claim(4, { mergedFrom: [claim(1), { id: 'broken', claim: 'bad', sources: 3 }] });
+    expect(checkConsolidated(damaged)?.code).toBe('consolidated-invalid-history');
+    const result = knowledgeEvidenceSchema.validate({ Mara: { consolidated: [damaged, claim(5)] } });
+    expect(result.data.Mara.consolidated).toEqual([claim(5)]);
+    expect(result.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'consolidated-invalid-history' })]));
+});
+
+test('backup merge preserves the complete nested original records', () => {
+    const initial = seed();
+    applyClaimMerges('Mara', [group()], initial.consolidated);
+    const file = structuredClone(getEvidenceFile('Mara'));
+    const envelope = buildBackupEnvelope({ metadata: { knowledgeEvidence: { Mara: file } } });
+    const plan = planRestore(envelope, { knowledgeEvidence: { Mara: { raw: [], consolidated: [], archivedRaw: [] } } });
+    expect(plan.ok).toBe(true);
+    expect(plan.plan.sections.knowledgeEvidence.Mara.consolidated).toEqual(file.consolidated);
+});
+
+test('restoring pre-merge claims preserves the live merge and its ability to unmerge', () => {
+    const initial = seed();
+    const envelope = buildBackupEnvelope({ metadata: { knowledgeEvidence: { Mara: initial } } });
+    applyClaimMerges('Mara', [group()], initial.consolidated);
+    const current = structuredClone(getEvidenceFile('Mara'));
+    const result = planRestore(envelope, { knowledgeEvidence: { Mara: current } });
+    expect(result.ok).toBe(true);
+    const restored = result.plan.sections.knowledgeEvidence.Mara;
+    expect(restored.consolidated).toEqual(current.consolidated);
+    expect(result.summary.knowledgeEvidence.conflicts).toBeGreaterThanOrEqual(2);
+    expect(result.summary.knowledgeEvidence.skipped).toEqual(expect.arrayContaining([
+        expect.objectContaining({ record: 'con-001', reason: expect.stringContaining('merge history') }),
+        expect.objectContaining({ record: 'con-002', reason: expect.stringContaining('merge history') }),
+    ]));
+    seed('Mara', restored.consolidated);
+    expect(unmergeConsolidated('Mara', current.consolidated.find(c => c.mergedFrom).id)).toBe(true);
+    expect(getEvidenceFile('Mara').consolidated.map(c => c.id).sort()).toEqual(['con-001', 'con-002', 'con-003']);
+});
+
+test.each([
+    ['incoming history versus live claim', [claim(1)], [claim(4, { mergedFrom: [claim(1), claim(2)] })]],
+    ['nested history versus live claim', [claim(1)], [claim(6, { mergedFrom: [claim(4, { mergedFrom: [claim(1), claim(2)] }), claim(5)] })]],
+    ['live history versus incoming claim', [claim(6, { mergedFrom: [claim(4, { mergedFrom: [claim(1), claim(2)] }), claim(5)] })], [claim(1)]],
+    ['history versus history', [claim(4, { mergedFrom: [claim(1), claim(2)] })], [claim(6, { mergedFrom: [claim(1), claim(5)] })]],
+    ['incoming siblings', [], [claim(4, { mergedFrom: [claim(1), claim(2)] }), claim(1)]],
+    ['new NPC incoming siblings', null, [claim(4, { mergedFrom: [claim(1), claim(2)] }), claim(1)]],
+])('backup conflicts reserve all undo ids: %s', (_label, current, incoming) => {
+    const file = consolidated => ({ npc: 'Mara', raw: [], archivedRaw: [], consolidated });
+    const envelope = buildBackupEnvelope({ metadata: { knowledgeEvidence: { Mara: file([...incoming, claim(9)]) } } });
+    const destination = { knowledgeEvidence: current === null ? {} : { Mara: file(current) } };
+    const before = structuredClone(destination);
+    const result = planRestore(envelope, destination);
+    expect(result.ok).toBe(true);
+    expect(result.plan.sections.knowledgeEvidence.Mara.consolidated).toEqual([
+        ...(current?.length ? current : [incoming[0]]), claim(9),
+    ]);
+    expect(result.summary.knowledgeEvidence.conflicts).toBe(1);
+    expect(result.summary.knowledgeEvidence.skipped).toEqual([
+        expect.objectContaining({ reason: expect.stringContaining('merge history') }),
+    ]);
+    expect(destination).toEqual(before);
+});
+
+test('proposal is read-only, approval rechecks edits, malformed replies throw and guard releases', async () => {
+    const initial = seed();
+    core.setFakeApi(() => JSON.stringify({ merges: [group()] }));
+    const review = await proposeClaimMerges('Mara');
+    expect(review.groups[0]).toMatchObject({ sourceMessages: 2 });
+    expect(getEvidenceFile('Mara').consolidated).toEqual(initial.consolidated);
+    updateConsolidated('Mara', 'con-001', { claim: 'Hand edited' });
+    expect(approveClaimMerges(review, review.groups)).toMatchObject({ createdCount: 0 });
+    core.setFakeApi(() => '{}');
+    await expect(proposeClaimMerges('Mara')).rejects.toThrow('"merges" list');
+    expect(state.consolidationInFlight.size).toBe(0);
+});
+
+test('budget fits clustered batches and reports cross-batch omissions', async () => {
+    seed('Mara', Array.from({ length: 6 }, (_, i) => claim(i + 1, { claim: `watch duty ${i}` })));
+    saveSettings({ contextLimit: 1000, maxTokens: 100 });
+    vi.spyOn(core, 'estimateTokens').mockImplementation(text => text.includes('<claims>') ? (text.match(/\[con-/g) || []).length * 300 : 1);
+    const requests = [];
+    core.setFakeApi(request => { requests.push(request); return '{"merges":[]}'; });
+    const review = await proposeClaimMerges('Mara');
+    expect(requests).toHaveLength(3);
+    expect(review.split).toBe(true);
+    for (const request of requests) {
+        expect((request.userContent.match(/\[con-/g) || [])).toHaveLength(2);
+        expect(request.userContent).not.toMatch(/Quote:|watch 0|Source claims/);
+    }
+});
+
+test('scope changes invalidate pending approval and in-flight replies', async () => {
+    seed();
+    core.setFakeApi(() => JSON.stringify({ merges: [group()] }));
+    const review = await proposeClaimMerges('Mara');
+    bumpEpoch();
+    expect(() => approveClaimMerges(review, review.groups)).toThrow('Chat changed');
+    core.setFakeApi(() => { bumpEpoch(); return '{"merges":[]}'; });
+    await expect(proposeClaimMerges('Mara')).rejects.toThrow('Chat changed');
+});
+
+test('preclustering is deterministic and retains negation tokens', () => {
+    const items = [claim(1, { claim: 'not' }), claim(2, { claim: 'not' }), claim(3, { claim: 'yes' })];
+    expect(clusterMergeClaims(items)).toEqual(clusterMergeClaims([...items].reverse()));
+    expect(clusterMergeClaims(items).map(c => c.id)).toEqual(['con-001', 'con-002', 'con-003']);
+});

@@ -1490,6 +1490,7 @@ function growthContentSafeToRerender(modal) {
     if (!content) return false;
     if (content.querySelector('[aria-busy="true"]')) return false;
     if (content.querySelector('#kt-growth-psychoanalyze-text')) return false;
+    if (content.querySelector('#kt-growth-merge-review')) return false;
     const active = document.activeElement;
     if (active && active !== document.body && content.contains(active)) return false;
     return true;
@@ -1534,6 +1535,7 @@ function renderGrowthProfileContent(name, observations, profile, canon, truncate
                     </div>` : `<div class="kt-growth-obs-tools">
                         <button class="mwt-btn kt-growth-con-del-btn" data-action="con-delete" data-id="${escapeHtml(o.id || '')}" title="Delete this consolidated claim" aria-label="Delete consolidated claim">🗑</button>
                         <button class="mwt-btn kt-growth-con-expand-btn" data-action="con-expand" data-id="${escapeHtml(o.id || '')}" title="Undo consolidation — restore source observations to raw"><span aria-hidden="true">↩</span> Expand</button>
+                        ${o.merged ? `<button class="mwt-btn kt-growth-con-unmerge-btn" data-id="${escapeHtml(o.id || '')}" title="Restore the original claims one merge level back">Unmerge</button>` : ''}
                     </div>`}
                 </div>
             `).join('')}
@@ -1556,6 +1558,7 @@ function renderGrowthProfileContent(name, observations, profile, canon, truncate
                 <button class="mwt-btn mwt-btn-primary" id="kt-growth-capture" title="Extract new behavioral evidence (observations + verbatim quotes) from recent messages and append it to the evidence store. One API call."><span aria-hidden="true">🔍</span> Capture Evidence</button>
                 <button class="mwt-btn mwt-btn-primary" id="kt-growth-regenerate" title="Synthesize the profile from existing evidence (no re-capture). One API call. Disabled if no evidence on file." ${observations.length === 0 ? 'disabled' : ''}><span aria-hidden="true">📝</span> Generate Profile</button>
                 <button class="mwt-btn" id="kt-growth-consolidate" title="Distill raw observations into consolidated claims. Consumed raw entries are archived. Disabled if fewer than 2 non-canon raw observations." ${nonCanonRawCount < 2 ? 'disabled' : ''}><span aria-hidden="true">🔗</span> Consolidate</button>
+                <button class="mwt-btn" id="kt-growth-merge" title="Propose duplicate-claim groups for approval. Edited claims are excluded." ${Object.values(obsByCategory).some(list => list.filter(o => o.tier === 'consolidated' && o.editedAt == null).length >= 2) ? '' : 'disabled'}>Merge similar claims</button>
                 <button class="mwt-btn" id="kt-growth-backfill" title="Expand ILS summary messages back to their originals and capture evidence from the restored text (one-time/bounded)."><span aria-hidden="true">📦</span> Backfill</button>
                 <button class="mwt-btn" id="kt-growth-catchup" title="Continuously read ALL history (summarized + live) until evidence is caught up to the current chat. Fires a notification when done."><span aria-hidden="true">🚀</span> Catch Up</button>
             </div>
@@ -1823,8 +1826,9 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
         const obsId = el.closest('.kt-growth-obs')?.dataset.obsId;
         if (!obsId) return;
         el.addEventListener('blur', async () => {
-            const { updateRawObservation } = await import('./evidence.js');
-            updateRawObservation(name, obsId, { claim: el.textContent.trim() });
+            const { updateRawObservation, updateConsolidated } = await import('./evidence.js');
+            const update = el.closest('.kt-growth-obs')?.dataset.tier === 'consolidated' ? updateConsolidated : updateRawObservation;
+            if (!update(name, obsId, { claim: el.textContent.trim() })) flash('Evidence edit could not be saved.', 'error');
         });
     });
 
@@ -1900,6 +1904,60 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
                 flash('Consolidated claim expanded — source observations restored to raw.');
             }
         });
+    });
+
+    modal.querySelectorAll('.kt-growth-con-unmerge-btn').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const { unmergeConsolidated } = await import('./evidence.js');
+            if (unmergeConsolidated(name, btn.dataset.id)) {
+                await refreshGrowthModalContent(modal, name, triggerBtn, 'Original claims restored.');
+            } else flash('Unmerge could not be saved; the claim was left unchanged.', 'error');
+        });
+    });
+
+    modal.querySelector('#kt-growth-merge')?.addEventListener('click', async () => {
+        const btn = modal.querySelector('#kt-growth-merge');
+        try {
+            setControlBusy(btn, true);
+            const { proposeClaimMerges, approveClaimMerges } = await import('./growth_merge.js');
+            const review = await proposeClaimMerges(name, { onProgress: ({ category, batch }) => {
+                btn.textContent = `Reviewing ${category}, batch ${batch}…`;
+            } });
+            modal.querySelector('#kt-growth-merge-review')?.remove();
+            if (!review.groups.length) {
+                flash('No admissible merge groups found.' + (review.split ? ' Duplicates across batches may remain.' : ''), 'info');
+                return;
+            }
+            const panel = document.createElement('section');
+            panel.id = 'kt-growth-merge-review';
+            panel.setAttribute('aria-label', 'Review proposed claim merges');
+            panel.innerHTML = `<h3>Review proposed merges</h3><p>Nothing has been changed. Accept or reject each group, then apply accepted groups.</p>`
+                + (review.split ? '<p>Input was split into batches. Duplicates across batches may remain.</p>' : '')
+                + review.groups.map((group, i) => `<fieldset data-merge-group="${i}"><legend>Group ${i + 1} · ${group.sourceMessages} distinct source messages</legend>`
+                    + group.originals.map((original, j) => `<p>${escapeHtml(original.claim)}<br><small>${escapeHtml(group.spans[j])}</small></p>`).join('')
+                    + `<p><strong>Replacement:</strong> ${escapeHtml(group.claim)}</p><p>Confidence: ${escapeHtml(group.confidence)}</p>`
+                    + `<label for="kt-merge-accept-${i}"><input id="kt-merge-accept-${i}" type="radio" name="kt-merge-${i}" value="accept"> Accept</label> `
+                    + `<label for="kt-merge-reject-${i}"><input id="kt-merge-reject-${i}" type="radio" name="kt-merge-${i}" value="reject" checked> Reject</label></fieldset>`).join('')
+                + '<button class="mwt-btn" data-merge-apply>Apply accepted groups</button> <button class="mwt-btn" data-merge-cancel>Cancel review</button>';
+            modal.querySelector('.kt-growth-evidence').before(panel);
+            panel.querySelector('[data-merge-cancel]').addEventListener('click', () => panel.remove());
+            panel.querySelector('[data-merge-apply]').addEventListener('click', async () => {
+                try {
+                    const accepted = review.groups.filter((_, i) => panel.querySelector(`[name="kt-merge-${i}"]:checked`)?.value === 'accept');
+                    const result = approveClaimMerges(review, accepted);
+                    if (!result.ok) throw new Error(result.reason || 'Evidence could not be saved.');
+                    const skipped = accepted.length - result.createdCount;
+                    panel.remove();
+                    await refreshGrowthModalContent(modal, name, triggerBtn,
+                        `Merged ${result.mergedCount} claims into ${result.createdCount}.` + (skipped ? ` ${skipped} changed or invalid groups skipped.` : ''));
+                } catch (err) { flash(err.message, 'error'); }
+            });
+        } catch (err) {
+            flash(`Merge proposal failed: ${err.message}`, 'error');
+        } finally {
+            setControlBusy(btn, false);
+            btn.textContent = 'Merge similar claims';
+        }
     });
 
     // ── Capture Evidence ──

@@ -1,0 +1,67 @@
+/** @vitest-environment jsdom */
+import { beforeEach, afterEach, test, expect, vi } from 'vitest';
+import { resetCoreStubs, setFakeApi } from './stubs/core.js';
+import { getEvidenceFile, saveEvidenceMap } from '../knowledge/evidence.js';
+import { saveSettings } from '../knowledge/settings.js';
+import { _clearCacheForTests, _setCacheForTests } from '../knowledge/store.js';
+import { refreshOpenGrowthModal } from '../knowledge/render.js';
+
+beforeEach(() => {
+    resetCoreStubs();
+    _clearCacheForTests();
+    saveSettings({ scope: 'global', apiUrl: 'https://example.test', modelName: 'test' });
+    _setCacheForTests('Knowledge Tracker', { registry: { Mara: { uid: 7, type: 'major' } } });
+    const file = getEvidenceFile('Mara');
+    file.consolidated = [1, 2].map(n => ({ id: `con-00${n}`, category: 'trait', claim: `Watches <${n}>`, sources: [] }));
+    saveEvidenceMap();
+    document.body.innerHTML = '<div id="kt-growth-modal" data-npc="Mara"><div class="kt-growth-content"></div><div class="mwt-modal-statusbar"><span class="mwt-status" role="status"></span></div></div>';
+    setFakeApi(() => JSON.stringify({ merges: [{ ids: ['con-001', 'con-002'], claim: 'Watches <carefully>', confidence: 'medium' }] }));
+});
+afterEach(() => { document.body.innerHTML = ''; _clearCacheForTests(); vi.restoreAllMocks(); });
+
+test('review is reject-by-default, escapes text, applies only approval, and exposes Unmerge', async () => {
+    await refreshOpenGrowthModal('Mara');
+    document.querySelector('#kt-growth-merge').click();
+    await vi.waitFor(() => expect(document.querySelector('#kt-growth-merge-review')).not.toBeNull());
+    expect(getEvidenceFile('Mara').consolidated).toHaveLength(2);
+    expect(document.querySelector('[value="reject"]').checked).toBe(true);
+    expect(document.querySelector('#kt-growth-merge-review').textContent).toContain('Watches <carefully>');
+    expect(document.querySelector('carefully')).toBeNull();
+    document.querySelector('[value="accept"]').click();
+    document.querySelector('[data-merge-apply]').click();
+    await vi.waitFor(() => expect(document.querySelector('.kt-growth-con-unmerge-btn')).not.toBeNull());
+    expect(getEvidenceFile('Mara').consolidated).toHaveLength(1);
+    document.querySelector('.kt-growth-con-unmerge-btn').click();
+    await vi.waitFor(() => expect(getEvidenceFile('Mara').consolidated).toHaveLength(2));
+});
+
+test('consolidated inline edits save to the correct tier and disable merging', async () => {
+    await refreshOpenGrowthModal('Mara');
+    const editor = document.querySelector('.kt-growth-obs-claim');
+    editor.textContent = 'Hand-authored watch';
+    editor.dispatchEvent(new Event('blur'));
+    await vi.waitFor(() => expect(getEvidenceFile('Mara').consolidated[0].editedAt).toBeTypeOf('number'));
+    expect(getEvidenceFile('Mara').consolidated[0].claim).toBe('Hand-authored watch');
+    await refreshOpenGrowthModal('Mara');
+    expect(document.querySelector('#kt-growth-merge').disabled).toBe(true);
+});
+
+test('focusing and blurring unchanged text keeps claims eligible for merge proposals', async () => {
+    const before = structuredClone(getEvidenceFile('Mara'));
+    const api = vi.fn(() => JSON.stringify({ merges: [{ ids: ['con-001', 'con-002'], claim: 'Watches carefully', confidence: 'medium' }] }));
+    setFakeApi(api);
+    await refreshOpenGrowthModal('Mara');
+    const editor = document.querySelector('.kt-growth-obs-claim');
+    editor.focus();
+    expect(document.activeElement).toBe(editor);
+    editor.blur();
+    // Flush the asynchronous blur handler's dynamic import before checking.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(getEvidenceFile('Mara')).toEqual(before);
+    await refreshOpenGrowthModal('Mara');
+    expect(document.querySelector('#kt-growth-merge').disabled).toBe(false);
+    document.querySelector('#kt-growth-merge').click();
+    await vi.waitFor(() => expect(document.querySelector('#kt-growth-merge-review')).not.toBeNull());
+    expect(api).toHaveBeenCalledOnce();
+    expect(getEvidenceFile('Mara')).toEqual(before);
+});
