@@ -1944,7 +1944,12 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             setControlBusy(btn, true); btn.textContent = '⏳ Consolidating…';
             flash('Consolidating evidence…', 'info');
             const { runConsolidation } = await import('./growth.js');
-            const { consolidatedCount, archivedCount, totalConsolidated } = await runConsolidation(name);
+            const { consolidatedCount, archivedCount, totalConsolidated, batchesApplied, totalBatches } = await runConsolidation(name, {
+                onProgress: ({ applied, total }) => {
+                    btn.textContent = `⏳ Consolidating ${Math.min(applied + 1, total)} of ${total}…`;
+                    flash(`${applied} of ${total} batches applied…`, 'info');
+                },
+            });
 
             // Re-render the modal in place so the consolidated state appears
             // without closing/reopening (which would lose any unsaved profile
@@ -1954,9 +1959,11 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             // rather than replacing it, so a bare "consolidated into N claims"
             // would read as if the claims from earlier passes were gone.
             const totalNote = totalConsolidated > consolidatedCount ? ` (${totalConsolidated} total)` : '';
-            const msg = `+${consolidatedCount} consolidated claim${consolidatedCount !== 1 ? 's' : ''}${totalNote}; ${archivedCount} raw observation${archivedCount !== 1 ? 's' : ''} archived.`;
+            const msg = `+${consolidatedCount} consolidated claim${consolidatedCount !== 1 ? 's' : ''}${totalNote}; ${archivedCount} raw observation${archivedCount !== 1 ? 's' : ''} archived.`
+                + (totalBatches > 1 ? ` ${batchesApplied} of ${totalBatches} batches applied. Observations in different batches cannot be grouped together.` : '');
             await refreshGrowthModalContent(modal, name, triggerBtn, msg);
         } catch (err) {
+            if (err.batchesApplied > 0) await refreshGrowthModalContent(modal, name, triggerBtn, err.message);
             flash(`Consolidation failed: ${err.message}`, 'error');
             setControlBusy(btn, false); btn.innerHTML = '<span aria-hidden="true">🔗</span> Consolidate';
         }

@@ -179,6 +179,10 @@ describe('Module 3 review — regression probes', () => {
         let scope = 'A';
         let writtenScope;
         const c = { refuseIfGrowthPaused() {}, captureScope: () => scope,
+            hasValidSettings: () => true, getSettings: () => ({ contextLimit: 0 }),
+            getRawForConsolidation: () => [{ id: 'obs-001' }],
+            fitConsolidationBatch: async (_name, pool) => pool,
+            isCancellation: () => false,
             scopeStillCurrent: token => ({ ok: token === scope }), getRegistry: () => ({ Mara: { uid: 1 } }),
             consolidateEvidence: () => new Promise(resolve => { complete = resolve; }),
             applyConsolidation: () => { writtenScope = scope; return {}; },
@@ -186,6 +190,7 @@ describe('Module 3 review — regression probes', () => {
             state: { consolidationInFlight: new Set() } };
         load('growth.js', 'export async function runConsolidation(', '// ─── Profile regeneration', c);
         const pending = c.runConsolidation('Mara');
+        for (let i = 0; i < 10 && !complete; i++) await Promise.resolve();
         scope = 'B';
         complete({ consolidated: [], sourceIds: [] });
         await expect(pending).rejects.toThrow(/Chat changed/);

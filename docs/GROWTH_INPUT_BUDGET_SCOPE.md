@@ -1,13 +1,14 @@
 # Growth model inputs that fit the model: input budget and claim merging — scope
 
-**Status:** Part A implemented, 2026-12-04; Parts B and C remain scoped only.
+**Status:** Parts A and B implemented, 2026-12-04; Part C remains scoped only.
 Part A uses manual context configuration, a 10% margin, a live input-allowance
 display, and advisory backend-overflow hints (§10.1, §10.6, §10.7). Automated
 coverage is in `test/growth_input_budget.test.js`,
 `test/growth_input_budget_settings.test.js`, `test/growth_response_shape.test.js`,
 and `test/auto_consolidation.test.js`. Live-backend estimate/usage QA remains
-outstanding. Part A refuses oversized requests; it does not fit their inputs
-(Part B).
+pending. Part B includes the evidence view and Phase 3 batching/window
+fitting; automated batching coverage is in `test/growth_batch_budget.test.js`.
+Live-backend Part B QA remains pending.
 **Date:** 2026-12-04
 **Source:** host testing with a local model that has a 32k context window:
 Generate Profile sent about 80k tokens. Reviewing that led to a second gap:
@@ -677,6 +678,26 @@ Host QA (release gate):
 
 Phases 2 and 3 are independent of each other. Phase 1 is useful alone and
 is the smallest safe change.
+
+### Phase 3 implementation notes (2026-12-04)
+
+- Manual consolidation snapshots the pool, orders it by numeric observation ID,
+  plans fitted consecutive batches, and holds the per-NPC guard throughout.
+  Each successful reply is applied immediately; a later failure reports applied
+  and total batches without rolling back earlier commits. Uncited stayers are
+  presented only once per run. The Growth button reports batch progress.
+- Automatic consolidation retains the 150-item ceiling and per-scan call cap;
+  fitting can lower the number presented by each call.
+- Capture uses binary search over complete prompt text: bootstrap retains the
+  newest window, while delta/backfill retain the oldest pending window. Cursors
+  are derived from fitted windows. Chronicle, then world state, can yield when
+  even the minimum window cannot fit; mandatory context is never truncated.
+- Backfill has only a timestamp cursor. With budgeting enabled, a same-timestamp
+  group is indivisible (and can exceed the message-count cap); if that minimum
+  group cannot fit, the request refuses without moving the cursor. This avoids
+  skipping unsent originals with equal timestamps. At context limit 0 the
+  existing selection remains unchanged.
+- Batching cannot combine claims across calls; Part C remains separate work.
 
 Orientation by file (line numbers as of 2026-12-04, v2.20.1):
 

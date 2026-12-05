@@ -40,8 +40,8 @@
  * scan spends at most AUTO_CONSOLIDATION_MAX_CALLS_PER_SCAN calls across ALL
  * NPCs, round-robin, so enabling the feature on a chat with several big
  * backlogs costs a few calls per capture rather than a burst of dozens. The
- * manual button keeps presenting the whole pool in one call, exactly as
- * before.
+ * manual button processes its snapshot in fitted consecutive batches when a
+ * Knowledge context limit is configured; at 0 it keeps the single-call path.
  *
  * Overlap protection: runConsolidation holds a per-NPC in-flight guard
  * (growth.js), and maybeRunAutoConsolidation holds a single scan guard —
@@ -73,8 +73,7 @@ import { runConsolidation } from './growth.js';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
-/** Max raw observations presented to one consolidation API call (automatic
- *  passes only; manual passes present the whole pool). */
+/** Max automatic batch size; the Knowledge input allowance may lower it. */
 export const AUTO_CONSOLIDATION_BATCH_LIMIT = 150;
 
 /** Max consolidation API calls one scan may spend, across ALL eligible NPCs

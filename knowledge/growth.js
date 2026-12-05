@@ -47,6 +47,9 @@ import { scopeStillCurrent } from '../core/scope.js';
 import { getOrCreateReceiptIdentity, getReceiptIdentity } from '../core/message_identity.js';
 import { formatProfileEvidence, formatConsolidationEvidence } from './growth_timeline.js';
 import { fitGrowthEvidenceRequest } from './growth_view_budget.js';
+import { fitGrowthWindow, dropGrowthOptionalContext } from './growth_batch_budget.js';
+import { getSettings } from './settings.js';
+import { obsSeq } from './evidence.js';
 // Part 6 (§7.4) pause guard for the Growth profiler's direct entry points.
 // Direct import (not the barrel) so the REAL pause singleton is read even under
 // the test barrel→stub alias — the same rule knowledge/index.js applies to its
@@ -164,7 +167,7 @@ export function getIndexedMessages(count = EVIDENCE_MESSAGE_WINDOW) {
     return getIndexedMessageWindow(count)?.text ?? null;
 }
 
-function getIndexedMessageWindow(count = EVIDENCE_MESSAGE_WINDOW) {
+function getIndexedMessageWindow(count = EVIDENCE_MESSAGE_WINDOW, variants = true) {
     const chat = getChat();
     if (!chat || !chat.length) return null;
 
@@ -198,8 +201,11 @@ function getIndexedMessageWindow(count = EVIDENCE_MESSAGE_WINDOW) {
         const ts = normalizeSendDate(chat[i]?.send_date);
         if (ts >= cursor.ts) cursor = { ts, index: i };
     }
-    if (cursor.index >= 0) cursor.identity = getOrCreateReceiptIdentity(chat[cursor.index]);
-    return { text: lines.join('\n'), cursor };
+    const result = { text: lines.join('\n'), cursor, count: end - startIdx, boundary: chat[cursor.index] };
+    if (variants && getSettings().contextLimit > 0) {
+        result.windows = Array.from({ length: result.count }, (_, i) => getIndexedMessageWindow(i + 1, false));
+    } else if (variants && cursor.index >= 0) cursor.identity = getOrCreateReceiptIdentity(chat[cursor.index]);
+    return result;
 }
 
 // ─── Canon extraction ────────────────────────────────────────────────────────
@@ -275,7 +281,7 @@ export async function captureEvidence(name, uid, captureWindow = getIndexedMessa
     if (!hasValidSettings()) throw new Error('No API connection configured.');
     const scopeBefore = captureScope();
 
-    const messages = captureWindow?.text;
+    let messages = captureWindow?.text;
     if (!messages) throw new Error('No recent messages to analyze.');
 
     // Load factual/canon context only, stripping identity prose structurally.
@@ -291,23 +297,34 @@ export async function captureEvidence(name, uid, captureWindow = getIndexedMessa
     }
     if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during capture — result discarded.');
 
-    const worldState = getWorldStateFactual();
-    const chronicle = getLatestChronicleEntry();
+    const context = { worldState: getWorldStateFactual(), chronicle: getLatestChronicleEntry() };
 
-    const userContent = [
+    const buildContent = text => [
         `<target_npc>${name}</target_npc>`,
         '',
         existingContext ? `<existing_context>\n${existingContext}\n</existing_context>` : '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
-        chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
+        context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '',
         '',
         '<messages>',
-        messages,
+        text,
         '</messages>',
         '',
         '='.repeat(60),
         `Extract behavioral observations about ${name}. ${GROWTH_EVIDENCE_RESPONSE.reminder}`,
     ].filter(Boolean).join('\n');
+
+    if (captureWindow.windows) {
+        const windows = captureWindow.windows;
+        const count = await fitGrowthWindow(GROWTH_EVIDENCE_PROMPT, captureWindow.count,
+            n => buildContent(windows[n - 1]?.text || ''),
+            { dropContext: () => dropGrowthOptionalContext(context) });
+        Object.assign(captureWindow, windows[count - 1]);
+        messages = captureWindow.text;
+        if (captureWindow.boundary) captureWindow.cursor.identity = getOrCreateReceiptIdentity(captureWindow.boundary);
+    }
+    const userContent = buildContent(messages);
+
 
     const raw = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries: 1 });
     const cleaned = normaliseOutput(raw);
@@ -780,14 +797,31 @@ export async function runCaptureOnly(name) {
  *   to user generations.
  * @returns {Promise<{consolidated:Array<{category:string, claim:string, sources:number[], confidence?:string}>, sourceIds:string[]}>}
  */
-export async function consolidateEvidence(name, { limit, unseenOnly = false, trigger } = {}) {
+function consolidationContent(name, rawForCon) {
+    const rawText = formatConsolidationEvidence(getEvidenceFile(name, false), rawForCon);
+    return [
+        `<target_npc>${name}</target_npc>`, '', '<raw_observations>', rawText,
+        '</raw_observations>', '', '='.repeat(60),
+        `Consolidate the raw observations for ${name}. Output only JSON.`,
+    ].join('\n');
+}
+
+async function fitConsolidationBatch(name, pool) {
+    const numbered = pool.map((o, i) => ({ ...o, numericId: i + 1 }));
+    const count = await fitGrowthWindow(GROWTH_CONSOLIDATION_PROMPT, numbered.length,
+        n => consolidationContent(name, numbered.slice(0, n)));
+    return numbered.slice(0, count);
+}
+
+export async function consolidateEvidence(name, { limit, unseenOnly = false, trigger, batch } = {}) {
     if (!hasValidSettings()) throw new Error('No API connection configured.');
 
-    const rawForCon = getRawForConsolidation(name, { limit, unseenOnly });
+    let rawForCon = batch || getRawForConsolidation(name, { limit, unseenOnly });
     if (rawForCon.length === 0) {
         throw new Error(`No raw observations to consolidate for "${name}". (Canon-flagged observations are excluded from consolidation.)`);
     }
 
+    if (!batch) rawForCon = await fitConsolidationBatch(name, rawForCon);
     // Capture the ordered id list NOW, before the API round-trip. The user can
     // delete an observation or toggle canon during the call, shifting every
     // position after it. Threading this snapshot into applyConsolidation lets
@@ -796,18 +830,7 @@ export async function consolidateEvidence(name, { limit, unseenOnly = false, tri
     const sourceIds = rawForCon.map(o => o.id);
 
     // Format raw observations with their numeric IDs for the consolidator.
-    const rawText = formatConsolidationEvidence(getEvidenceFile(name, false), rawForCon);
-
-    const userContent = [
-        `<target_npc>${name}</target_npc>`,
-        '',
-        '<raw_observations>',
-        rawText,
-        '</raw_observations>',
-        '',
-        '='.repeat(60),
-        `Consolidate the raw observations for ${name}. Output only JSON.`,
-    ].join('\n');
+    const userContent = consolidationContent(name, rawForCon);
 
     const rawResponse = await ktFetchFromApi(GROWTH_CONSOLIDATION_PROMPT, userContent, { retries: 1, trigger: trigger ?? null });
     const cleaned = normaliseOutput(rawResponse);
@@ -861,13 +884,43 @@ export async function runConsolidation(name, opts = {}) {
         const info = registry[name];
         if (!info) throw new Error(`"${name}" is not in the NPC registry.`);
 
-        const { consolidated, sourceIds } = await consolidateEvidence(name, {
-            limit: opts.limit, unseenOnly: opts.unseenOnly === true, trigger: opts.trigger,
-        });
-        if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during consolidation — result discarded.');
-        const stats = applyConsolidation(name, consolidated, sourceIds);
-
-        return { ...stats, consolidated };
+        if (!hasValidSettings()) throw new Error('No API connection configured.');
+        let pool = getRawForConsolidation(name, { limit: opts.limit, unseenOnly: opts.unseenOnly === true });
+        if (!pool.length) throw new Error(`No raw observations to consolidate for "${name}". (Canon-flagged observations are excluded from consolidation.)`);
+        const manualBatches = getSettings().contextLimit > 0 && opts.trigger !== 'auto' && !opts.unseenOnly;
+        if (manualBatches) pool.sort((a, b) => obsSeq(a.id) - obsSeq(b.id) || a.id.localeCompare(b.id));
+        // Snapshot the pool once: uncited stayers must not be presented twice,
+        // and arrivals during the run belong to the next pass.
+        const batches = [];
+        while (pool.length) {
+            const batch = await fitConsolidationBatch(name, pool);
+            batches.push(batch);
+            pool = pool.slice(batch.length);
+            if (!manualBatches) break;
+        }
+        const totals = { consolidatedCount: 0, archivedCount: 0, totalConsolidated: 0,
+            consolidated: [], batchesApplied: 0, totalBatches: batches.length };
+        try {
+            for (const batch of batches) {
+                refuseIfGrowthPaused();
+                if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during consolidation — result discarded.');
+                opts.onProgress?.({ applied: totals.batchesApplied, total: batches.length });
+                const { consolidated, sourceIds } = await consolidateEvidence(name, { batch, trigger: opts.trigger });
+                if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during consolidation — result discarded.');
+                const stats = applyConsolidation(name, consolidated, sourceIds);
+                totals.consolidatedCount += stats.consolidatedCount;
+                totals.archivedCount += stats.archivedCount;
+                totals.totalConsolidated = stats.totalConsolidated;
+                totals.consolidated.push(...consolidated);
+                totals.batchesApplied++;
+                opts.onProgress?.({ applied: totals.batchesApplied, total: batches.length });
+            }
+        } catch (err) {
+            Object.assign(err, { batchesApplied: totals.batchesApplied, totalBatches: batches.length });
+            if (!isCancellation(err)) err.message += ` ${totals.batchesApplied} of ${batches.length} batches applied; applied batches were kept.`;
+            throw err;
+        }
+        return totals;
     } finally {
         state.consolidationInFlight.delete(name);
     }
@@ -965,7 +1018,7 @@ function getEligibleChatEnd(chat = getChat() || []) {
  * @param {number} sinceTs — the watermark (only messages newer than this)
  * @returns {{text:string, maxTs:number, count:number}|null}
  */
-function buildDeltaWindow(sinceTs, maxMessages = DELTA_MAX_MESSAGES, minMessages = DELTA_MIN_MESSAGES, sinceCursor = null) {
+function buildDeltaWindow(sinceTs, maxMessages = DELTA_MAX_MESSAGES, minMessages = DELTA_MIN_MESSAGES, sinceCursor = null, stampIdentity = true) {
     const chat = getChat();
     if (!chat || !chat.length) return null;
 
@@ -1022,8 +1075,8 @@ function buildDeltaWindow(sinceTs, maxMessages = DELTA_MAX_MESSAGES, minMessages
         lines.push(`[${idx}] ${name}: ${text}`);
     }
 
-    const lastIdentity = lastIndex === null || lastIndex < 0 ? null : getOrCreateReceiptIdentity(chat[lastIndex]);
-    return { text: lines.join('\n'), maxTs, lastIndex, lastIdentity, count: lines.length };
+    const lastIdentity = !stampIdentity || lastIndex === null || lastIndex < 0 ? null : getOrCreateReceiptIdentity(chat[lastIndex]);
+    return { text: lines.join('\n'), maxTs, lastIndex, lastIdentity, count: lines.length, windowCount: window.length };
 }
 
 /**
@@ -1072,7 +1125,7 @@ export async function runContinuousCapture(name, opts = {}) {
     if (uid === null || uid === undefined) return null;
 
     const sinceTs = getCaptureWatermark(name);
-    const delta = buildDeltaWindow(sinceTs, opts.maxMessages, opts.minMessages, getCaptureCursor(name));
+    let delta = buildDeltaWindow(sinceTs, opts.maxMessages, opts.minMessages, getCaptureCursor(name));
     if (!delta) return null;
     if (!delta.text) {
         if (!setCaptureWatermark(name, delta.maxTs, delta.lastIndex, delta.lastIdentity)) throw new Error('Evidence cursor could not be saved.');
@@ -1094,23 +1147,33 @@ export async function runContinuousCapture(name, opts = {}) {
 
     if (!scopeStillCurrent(scopeBefore).ok) return null;
 
-    const worldState = getWorldStateFactual();
-    const chronicle = getLatestChronicleEntry();
+    const context = { worldState: getWorldStateFactual(), chronicle: getLatestChronicleEntry() };
 
-    const userContent = [
+    const buildContent = text => [
         `<target_npc>${name}</target_npc>`,
         '',
         existingContext ? `<existing_context>\n${existingContext}\n</existing_context>` : '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
-        chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
+        context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '',
         '',
         '<recent_messages>',
-        delta.text,
+        text,
         '</recent_messages>',
         '',
         '='.repeat(60),
         `Extract behavioral observations about ${name} from these recent messages. ${GROWTH_EVIDENCE_RESPONSE.reminder}`,
     ].filter(Boolean).join('\n');
+
+    if (getSettings().contextLimit > 0) {
+        const windows = Array.from({ length: delta.windowCount }, (_, i) => buildDeltaWindow(sinceTs, i + 1, 1, getCaptureCursor(name), false));
+        const count = await fitGrowthWindow(GROWTH_EVIDENCE_PROMPT, delta.windowCount,
+            n => buildContent(windows[n - 1]?.text || ''),
+            { dropContext: () => dropGrowthOptionalContext(context) });
+        delta = windows[count - 1];
+        delta.lastIdentity = getOrCreateReceiptIdentity(getChat()[delta.lastIndex]);
+    }
+    const userContent = buildContent(delta.text);
+
 
     const rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries, trigger: opts.trigger ?? null });
     // KNOWLEDGE-04: the API await is the long gap. A chat switch during it
@@ -1335,7 +1398,7 @@ export async function runIlsBackfillCapture(name, opts = {}) {
     // Process the OLDEST `maxMessages` of the pending set. Advancing the
     // backfill watermark only across this batch means repeat runs continue
     // forward rather than leapfrogging the remainder.
-    const window = pending.slice(0, maxMessages);
+    let window = pending.slice(0, maxMessages);
 
     // Build the formatted message string for the evidence prompt. We use the
     // ORIGINAL message text (verbatim), not the summary. The idx is synthetic
@@ -1347,9 +1410,10 @@ export async function runIlsBackfillCapture(name, opts = {}) {
     // stripping still advances the watermark. Otherwise the next run re-
     // selects the same batch, strips it to nothing again, and Catch Up's
     // phase 1 sees no watermark movement — a permanent hard stop (item 6 fix).
+    const formatWindow = entries => {
     const lines = [];
     let maxTs = backfillWm ?? 0;
-    for (const entry of window) {
+    for (const entry of entries) {
         // Advance the watermark across every entry in the batch, even those
         // that produce no line — they WERE processed, there was just nothing
         // quotable in them.
@@ -1364,6 +1428,10 @@ export async function runIlsBackfillCapture(name, opts = {}) {
         const tag = entry.fromSummary ? '[restored]' : '';
         lines.push(`${tag}[${entry.idx}] ${name2}: ${text}`);
     }
+
+        return { lines, maxTs };
+    };
+    let { lines, maxTs } = formatWindow(window);
 
     if (lines.length === 0) {
         // No quotable text survived stripping — but the batch WAS processed.
@@ -1384,23 +1452,40 @@ export async function runIlsBackfillCapture(name, opts = {}) {
 
     if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during backfill — result discarded.');
 
-    const worldState = getWorldStateFactual();
-    const chronicle = getLatestChronicleEntry();
+    const context = { worldState: getWorldStateFactual(), chronicle: getLatestChronicleEntry() };
 
-    const userContent = [
+    const buildContent = text => [
         `<target_npc>${name}</target_npc>`,
         '',
         existingContext ? `<existing_context>\n${existingContext}\n</existing_context>` : '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
-        chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
+        context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '',
         '',
         '<messages>',
-        lines.join('\n'),
+        text,
         '</messages>',
         '',
         '='.repeat(60),
         `Extract behavioral observations about ${name} from these messages. ${GROWTH_EVIDENCE_RESPONSE.reminder}`,
     ].filter(Boolean).join('\n');
+
+    // Timestamp-only backfill cursors must never split a simultaneous group.
+    const ends = [];
+    for (let i = 0; i < pending.length; i++) {
+        if (i + 1 === pending.length || pending[i + 1].ts !== pending[i].ts) {
+            ends.push(i + 1);
+            if (i + 1 >= maxMessages) break;
+        }
+    }
+    if (getSettings().contextLimit > 0) {
+        const groups = await fitGrowthWindow(GROWTH_EVIDENCE_PROMPT, ends.length,
+            n => buildContent(formatWindow(pending.slice(0, ends[n - 1])).lines.join('\n')),
+            { dropContext: () => dropGrowthOptionalContext(context) });
+        window = pending.slice(0, ends[groups - 1]);
+        ({ lines, maxTs } = formatWindow(window));
+    }
+    const userContent = buildContent(lines.join('\n'));
+
 
     const rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries: _retries });
     if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during backfill — result discarded.');
