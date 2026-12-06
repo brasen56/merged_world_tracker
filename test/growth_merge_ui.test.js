@@ -76,6 +76,60 @@ test('focusing and blurring unchanged text keeps claims eligible for merge propo
     expect(getEvidenceFile('Mara')).toEqual(before);
 });
 
+const original = n => ({ id: `con-00${n}`, category: 'trait', claim: `Original ${n}`, sources: [] });
+function seedMergedClaim(extra = {}) {
+    const file = getEvidenceFile('Mara');
+    file.consolidated.push({ id: 'con-010', category: 'trait', claim: 'Merged watch', sources: [],
+        mergedFrom: [original(8), original(9)], mergedAt: 1, ...extra });
+    saveEvidenceMap();
+}
+
+test('Unmerge asks before discarding a hand edit of the merged claim', async () => {
+    seedMergedClaim({ editedAt: 5 });
+    const answers = [false, true];
+    const asked = [];
+    vi.stubGlobal('confirm', message => { asked.push(message); return answers.shift(); });
+    try {
+        await refreshOpenGrowthModal('Mara');
+        document.querySelector('.kt-growth-con-unmerge-btn').click();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(asked[0]).toContain('edited its text by hand');
+        expect(getEvidenceFile('Mara').consolidated.map(c => c.id)).toContain('con-010');
+        document.querySelector('.kt-growth-con-unmerge-btn').click();
+        await vi.waitFor(() => expect(getEvidenceFile('Mara').consolidated.map(c => c.id)).toEqual(['con-001', 'con-002', 'con-008', 'con-009']));
+    } finally { vi.unstubAllGlobals(); }
+});
+
+test('Unmerge of an unedited merged claim does not ask', async () => {
+    seedMergedClaim();
+    const confirmSpy = vi.fn(() => false);
+    vi.stubGlobal('confirm', confirmSpy);
+    try {
+        await refreshOpenGrowthModal('Mara');
+        document.querySelector('.kt-growth-con-unmerge-btn').click();
+        await vi.waitFor(() => expect(getEvidenceFile('Mara').consolidated.map(c => c.id)).not.toContain('con-010'));
+        expect(confirmSpy).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+});
+
+test('an open merge review and its choices survive the window refreshing', async () => {
+    seedMergedClaim();
+    await refreshOpenGrowthModal('Mara');
+    document.querySelector('#kt-growth-merge').click();
+    await vi.waitFor(() => expect(document.querySelector('#kt-growth-merge-review')).not.toBeNull());
+    document.querySelector('[value="accept"]').click();
+    // Unmerge refreshes the whole content area.
+    document.querySelector('.kt-growth-con-unmerge-btn').click();
+    await vi.waitFor(() => expect(document.querySelector('.kt-growth-con-unmerge-btn')).toBeNull());
+    const panel = document.querySelector('#kt-growth-merge-review');
+    expect(panel).not.toBeNull();
+    expect(panel.nextElementSibling?.classList.contains('kt-growth-evidence')).toBe(true);
+    expect(document.querySelector('[value="accept"]').checked).toBe(true);
+    document.querySelector('[data-merge-apply]').click();
+    await vi.waitFor(() => expect(document.querySelector('#kt-growth-merge-review')).toBeNull());
+    expect(getEvidenceFile('Mara').consolidated.find(c => c.mergedFrom)?.mergedFrom.map(c => c.id)).toEqual(['con-001', 'con-002']);
+});
+
 test('blank inline edits restore the saved text without removing evidence', async () => {
     await refreshOpenGrowthModal('Mara');
     const before = structuredClone(getEvidenceFile('Mara'));

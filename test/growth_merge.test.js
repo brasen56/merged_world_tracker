@@ -5,7 +5,7 @@ import { getEvidenceFile, saveEvidenceMap, applyClaimMerges, unmergeConsolidated
     validateClaimMerges, removeRepeatedClaims, clearEvidence, clearAllEvidence } from '../knowledge/evidence.js';
 import { checkConsolidated, knowledgeEvidenceSchema } from '../knowledge/schema.js';
 import { buildProfileEvidenceView } from '../knowledge/growth_timeline.js';
-import { proposeClaimMerges, approveClaimMerges, clusterMergeClaims, mergeSourceMessageSummary } from '../knowledge/growth_merge.js';
+import { proposeClaimMerges, approveClaimMerges, clusterMergeClaims, mergeSourceMessageSummary, mergeReviewNotes } from '../knowledge/growth_merge.js';
 import { growthDossierEvidence, growthDossierPromptEvidence } from '../knowledge/growth_dossier.js';
 import { saveSettings } from '../knowledge/settings.js';
 import { _clearCacheForTests, _setCacheForTests } from '../knowledge/store.js';
@@ -196,6 +196,55 @@ test('proposal is read-only, approval rechecks edits, malformed replies throw an
     core.setFakeApi(() => '{}');
     await expect(proposeClaimMerges('Mara')).rejects.toThrow('"merges" list');
     expect(state.consolidationInFlight.size).toBe(0);
+});
+
+test('an unreadable reply is retried once with a reminder', async () => {
+    seed();
+    const requests = [];
+    core.setFakeApi(request => { requests.push(request); return requests.length === 1 ? 'not json' : JSON.stringify({ merges: [group()] }); });
+    const review = await proposeClaimMerges('Mara');
+    expect(requests).toHaveLength(2);
+    expect(requests[1].userContent).toContain('previous_attempt_rejected');
+    expect(requests[1].userContent.match(/\[con-\d+\]/g)).toEqual(requests[0].userContent.match(/\[con-\d+\]/g));
+    expect(review.groups).toHaveLength(1);
+    expect(review.failure).toBeNull();
+});
+
+test('a later failed batch keeps the groups already proposed and says where it stopped', async () => {
+    seed('Mara', [claim(1), claim(2), claim(3, { category: 'value' }), claim(4, { category: 'value' })]);
+    const api = vi.fn(request => request.userContent.includes('[con-001]') ? JSON.stringify({ merges: [group()] }) : 'not json');
+    core.setFakeApi(api);
+    const review = await proposeClaimMerges('Mara');
+    expect(api).toHaveBeenCalledTimes(3);
+    expect(review.groups.map(g => g.ids)).toEqual([['con-001', 'con-002']]);
+    expect(review.failure).toMatchObject({ category: 'value', batch: 1, message: expect.stringContaining('after 2 attempts') });
+    expect(mergeReviewNotes(review).join(' ')).toContain('Stopped early: value batch 1 failed');
+    expect(state.consolidationInFlight.size).toBe(0);
+    expect(approveClaimMerges(review, review.groups)).toMatchObject({ ok: true, mergedCount: 2, createdCount: 1 });
+});
+
+test('a scope change after earlier groups still discards the whole proposal', async () => {
+    seed('Mara', [claim(1), claim(2), claim(3, { category: 'value' }), claim(4, { category: 'value' })]);
+    core.setFakeApi(request => {
+        if (request.userContent.includes('[con-001]')) return JSON.stringify({ merges: [group()] });
+        bumpEpoch();
+        return '{"merges":[]}';
+    });
+    await expect(proposeClaimMerges('Mara')).rejects.toThrow('Chat changed');
+    expect(state.consolidationInFlight.size).toBe(0);
+});
+
+test('confidence case is normalized, missing confidence is low, and dropped groups are counted', async () => {
+    seed('Mara', [claim(1), claim(2), claim(3), claim(4)]);
+    core.setFakeApi(() => JSON.stringify({ merges: [
+        group(undefined, { confidence: ' High ' }),
+        group(['con-003', 'con-004'], { confidence: undefined }),
+        group(['con-001', 'missing']),
+    ] }));
+    const review = await proposeClaimMerges('Mara');
+    expect(review.groups.map(g => g.confidence)).toEqual(['high', 'low']);
+    expect(review.inadmissible).toBe(1);
+    expect(mergeReviewNotes(review)[0]).toContain('1 proposed group was not admissible');
 });
 
 test('budget fits clustered batches and reports cross-batch omissions', async () => {

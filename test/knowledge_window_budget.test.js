@@ -138,6 +138,30 @@ test('auto refusal notices dedupe by chat/type and rearm only after success', ()
     expect(notifyAutoBudgetRefusal('scan', new Error('network'), a)).toBe(false);
 });
 
+test('a sibling success does not rearm a refused state tracker notice', () => {
+    const chat = { identity: { key: 'notice-chat-subjects' } };
+    const error = Object.assign(new Error('too large'), { _isInputBudgetError: true });
+    const before = core.getFakeNotifications().length;
+    // Every auto run: Small succeeds, Big is refused — in either order.
+    for (let run = 0; run < 3; run++) {
+        clearAutoBudgetRefusal('state update', chat, 'Small');
+        notifyAutoBudgetRefusal('state update', error, chat, 'Big');
+        notifyAutoBudgetRefusal('state update', error, chat, 'Other');
+    }
+    const toasts = core.getFakeNotifications().slice(before);
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].message).toContain('state update for "Big"');
+    // Quiet until every refused tracker has succeeded again.
+    clearAutoBudgetRefusal('state update', chat, 'Big');
+    notifyAutoBudgetRefusal('state update', error, chat, 'Big');
+    expect(core.getFakeNotifications().slice(before)).toHaveLength(1);
+    clearAutoBudgetRefusal('state update', chat, 'Big');
+    clearAutoBudgetRefusal('state update', chat, 'Other');
+    notifyAutoBudgetRefusal('state update', error, chat, 'Big');
+    expect(core.getFakeNotifications().slice(before)).toHaveLength(2);
+    clearAutoBudgetRefusal('state update', chat, 'Big');
+});
+
 test('fitting cannot dispatch an empty suffix after dropping the only narrative message', async () => {
     const window = createKnowledgeWindow(['Mara: Message oversized', ...Array(10).fill('')]);
     vi.spyOn(core, 'estimateTokens').mockImplementation(text => text.includes('oversized') ? 10000 : 1);

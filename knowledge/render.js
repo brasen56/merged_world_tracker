@@ -1446,7 +1446,7 @@ async function refreshGrowthModalContent(modal, name, triggerBtn, flashMsg) {
 
     const contentEl = modal.querySelector('.kt-growth-content');
     if (contentEl) {
-        contentEl.innerHTML = renderGrowthProfileContent(name, observations, preservedProfile, '', false, null, null, overrides);
+        replaceGrowthContent(contentEl, renderGrowthProfileContent(name, observations, preservedProfile, '', false, null, null, overrides));
         wireGrowthProfileEvents(modal, name, preservedProfile, triggerBtn);
     }
     if (flashMsg) {
@@ -1518,6 +1518,20 @@ function growthContentSafeToRerender(modal) {
  * lorebook, and the evidence section is editable (claim text, delete, promote
  * to canon) so the user can correct the model before saving.
  */
+/**
+ * Rebuild the Growth content area, carrying an open merge review across.
+ * The review's choices live in its own DOM nodes and listeners, so the same
+ * panel is re-inserted rather than re-rendered; approval rechecks every group
+ * against the evidence as it is then, so a panel that outlived an evidence
+ * change cannot apply a stale group.
+ */
+function replaceGrowthContent(contentEl, html) {
+    const review = contentEl.querySelector('#kt-growth-merge-review');
+    review?.remove();
+    contentEl.innerHTML = html;
+    if (review) contentEl.querySelector('.kt-growth-evidence')?.before(review);
+}
+
 function hasMergeEligiblePair(name) {
     const counts = new Map();
     for (const claim of getEvidenceFile(name, false)?.consolidated || []) {
@@ -1947,6 +1961,8 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
 
     modal.querySelectorAll('.kt-growth-con-unmerge-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
+            const edited = getEvidenceFile(name, false)?.consolidated?.find(c => c.id === btn.dataset.id)?.editedAt != null;
+            if (edited && !confirm('Unmerge this claim? You edited its text by hand; that edit will be discarded and the original claims return with their own wording.')) return;
             const { unmergeConsolidated } = await import('./evidence.js');
             if (unmergeConsolidated(name, btn.dataset.id)) {
                 await refreshGrowthModalContent(modal, name, triggerBtn, 'Original claims restored.');
@@ -1958,20 +1974,21 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
         const btn = modal.querySelector('#kt-growth-merge');
         try {
             setControlBusy(btn, true);
-            const { proposeClaimMerges, approveClaimMerges } = await import('./growth_merge.js');
+            const { proposeClaimMerges, approveClaimMerges, mergeReviewNotes } = await import('./growth_merge.js');
             const review = await proposeClaimMerges(name, { onProgress: ({ category, batch }) => {
                 btn.textContent = `Reviewing ${category}, batch ${batch}…`;
             } });
             modal.querySelector('#kt-growth-merge-review')?.remove();
+            const notes = mergeReviewNotes(review);
             if (!review.groups.length) {
-                flash('No admissible merge groups found.' + (review.split ? ' Duplicates across batches may remain.' : ''), 'info');
+                flash(['No admissible merge groups found.', ...notes].join(' '), 'info');
                 return;
             }
             const panel = document.createElement('section');
             panel.id = 'kt-growth-merge-review';
             panel.setAttribute('aria-label', 'Review proposed claim merges');
             panel.innerHTML = `<h3>Review proposed merges</h3><p>Nothing has been changed. Accept or reject each group, then apply accepted groups.</p>`
-                + (review.split ? '<p>Input was split into batches. Duplicates across batches may remain.</p>' : '')
+                + notes.map(note => `<p>${escapeHtml(note)}</p>`).join('')
                 + review.groups.map((group, i) => `<fieldset data-merge-group="${i}"><legend>Group ${i + 1} · ${group.sourceMessages} distinct source messages${group.unknownSources ? `; ${group.unknownSources} unknown source observations` : ''}</legend>`
                     + group.originals.map((original, j) => `<p>${escapeHtml(original.claim)}<br><small>${escapeHtml(group.spans[j])}</small></p>`).join('')
                     + `<p><strong>Replacement:</strong> ${escapeHtml(group.claim)}</p><p>Confidence: ${escapeHtml(group.confidence)}</p>`
@@ -2094,7 +2111,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             // Re-render the content with the new profile + evidence
             const contentEl = modal.querySelector('.kt-growth-content');
             if (contentEl) {
-                contentEl.innerHTML = renderGrowthProfileContent(name, observations, newProfile, '', truncated, null, null, overrides);
+                replaceGrowthContent(contentEl, renderGrowthProfileContent(name, observations, newProfile, '', truncated, null, null, overrides));
                 wireGrowthProfileEvents(modal, name, newProfile, triggerBtn);
             }
             const fitNotice = growthFitNotice(inputFit);
@@ -2281,7 +2298,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
                     quote: el.querySelector('.kt-growth-obs-quote')?.textContent?.replace(/^"|"$/g, '') || '',
                     canon: !!el.querySelector('.kt-growth-obs-canon'),
                 }));
-                contentEl.innerHTML = renderGrowthProfileContent(name, observations, editorText, '', false, null, null, overrides);
+                replaceGrowthContent(contentEl, renderGrowthProfileContent(name, observations, editorText, '', false, null, null, overrides));
                 wireGrowthProfileEvents(modal, name, editorText, triggerBtn);
             }
         }

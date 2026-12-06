@@ -1358,19 +1358,27 @@ export function validateClaimMerges(file, groups, snapshot) {
     const used = new Set();
     const valid = [];
     for (const group of Array.isArray(groups) ? groups : []) {
+        const confidence = mergeConfidence(group?.confidence);
         if (!Array.isArray(group?.ids) || group.ids.length < 2
             || new Set(group.ids).size !== group.ids.length
             || typeof group.claim !== 'string' || !group.claim.trim()
-            || !['low', 'medium', 'high'].includes(group.confidence)) continue;
+            || !confidence) continue;
         const originals = group.ids.map(id => live.get(id));
         if (group.ids.some((id, i) => used.has(id) || !presented.has(id) || !originals[i]
             || !isClaimMergeEligible(originals[i])
             || fingerprintValue(originals[i]) !== fingerprintValue(presented.get(id)))
             || originals.some(c => c.category !== originals[0].category)) continue;
         group.ids.forEach(id => used.add(id));
-        valid.push({ ids: [...group.ids], claim: group.claim.trim(), confidence: group.confidence });
+        valid.push({ ids: [...group.ids], claim: group.claim.trim(), confidence });
     }
     return valid;
+}
+
+/** Case and spacing are not a reason to drop a group; a missing value is the lowest confidence. */
+function mergeConfidence(value) {
+    if (value == null || (typeof value === 'string' && !value.trim())) return 'low';
+    const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return ['low', 'medium', 'high'].includes(text) ? text : null;
 }
 
 /** An original must remain schema-valid after becoming nested undo history. */

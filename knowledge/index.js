@@ -405,7 +405,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                         // Coordinator classification (TODO §1): the counter-
                         // driven auto-update is background work.
                         const result = await runStateUpdate(name, info.uid, { trigger: 'auto' });
-                        clearAutoBudgetRefusal('state update', scopeBefore);
+                        clearAutoBudgetRefusal('state update', scopeBefore, name);
                         if (result.unchanged) { bumpStateTrackerTimestamp(name); continue; }
                         const stagingItem = {
                             id: `auto-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, type: 'state', action: 'update', name, data: {},
@@ -452,7 +452,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                             console.log(`[MWT:Knowledge] Auto-update "${name}" cancelled (coordinator) — discarded.`);
                             return;
                         }
-                        notifyAutoBudgetRefusal('state update', err, scopeBefore);
+                        notifyAutoBudgetRefusal('state update', err, scopeBefore, name);
                         console.warn(`[MWT:Knowledge] Auto-update "${name}" failed:`, err.message);
                     }
                 }

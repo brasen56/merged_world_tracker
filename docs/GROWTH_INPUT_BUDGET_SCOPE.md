@@ -775,6 +775,14 @@ is the smallest safe change.
 - Consolidated edits now save through `updateConsolidated` in the Growth UI
   and stamp `editedAt`; edited claims are excluded from subsequent proposals.
   No archive stubbing/keep-in-full implementation is present to rerun here.
+- Review fixes (2026-12-05): an unreadable merge reply is retried once with a
+  reminder, refitted and never presenting more claims. A batch that still
+  fails stops the pass, but groups from earlier batches stay reviewable and
+  the panel says where it stopped; with no groups yet, the error is shown.
+  Confidence is case-insensitive and a missing value reads as low; groups the
+  validator drops are counted in the review. Unmerge asks first when the
+  merged claim was hand-edited. An open review survives the window's own
+  refreshes, and approval still rechecks every group.
 - Automated coverage: `test/growth_merge.test.js` and
   `test/growth_merge_ui.test.js`. Live-model spot checks, nested Unmerge host
   checks, before/after counts, and profile comparisons remain release gates.
@@ -1062,6 +1070,8 @@ Independent of Part C.
   context. Manual status lines (including no-change results) and staging
   details state reductions. Auto guard refusals toast once per type/chat;
   success rearms that notice. Every refusal still records local diagnostics.
+  State update runs per tracked entity, so its notice rearms only once every
+  refused entity has succeeded; a sibling's success no longer rearms it.
 - Enrich now describes the entry and messages provided, not full history.
   Cleanup reviews and the name-detection-only auto-update window are unchanged.
 - Automated coverage: `test/knowledge_window_budget.test.js`, plus updated

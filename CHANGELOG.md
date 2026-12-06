@@ -12,6 +12,116 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > **v1.4.23** onward are written as releases happen. For commit-level detail,
 > browse `git log` or the GitHub compare links at the bottom of this file.
 
+## [2.21.0]
+
+### Added
+
+- **🧠 Knowledge inputs that fit the model — input budgeting and reviewed
+  claim merging.** One new setting, **Knowledge model context size
+  (tokens)** (Knowledge settings, beside Max Tokens), tells MWT what the
+  backend Knowledge calls use can actually read. Host testing with a
+  32k-context model measured Generate Profile trying to send about 80,000
+  tokens of evidence — which either fails, or on backends that truncate
+  from the front quietly drops the system prompt, so the "profile" that
+  comes back was never written under the profile rules. With a size set,
+  every Knowledge call is measured before it is sent, Growth's heaviest
+  calls build their input to fit and say what they left out, duplicate
+  claims can be merged after review, and the windowed Knowledge calls fit
+  their message windows too. At **0** (the default) every call sends
+  exactly what it sends today — the whole feature is opt-in, and at no
+  setting is anything ever cut silently.
+  - **The guard covers every Knowledge model call.** Input is estimated
+    first (SillyTavern's tokenizer when one is available, otherwise
+    characters ÷ 4.5), the response reserve (Max Tokens) and a 10% safety
+    margin are added, and the total is compared with the setting. Over
+    budget, the call is refused before anything is sent: *"This request is
+    about 93,061 tokens including the response reserve and safety margin;
+    the Knowledge model's context is 32,768. Nothing was sent."* The
+    settings row shows the live input allowance (context minus response
+    reserve minus margin), each call's input estimate and guard result
+    land in its Diagnostics → Log record so the estimate can be compared
+    with the backend's real `prompt_tokens`, a guard refusal is never
+    retried, and while the setting is 0 a backend error that looks like a
+    context overflow gains an advisory hint pointing at the setting.
+  - **Generate Profile, Psychoanalyze and the Personality/Voice draft
+    build their evidence to fit.** The shared evidence view gets a token
+    budget and degrades in a fixed order: sample sets shrink first, then
+    lower-priority items collapse to lean one-line receipts, then
+    lower-priority items drop. Canon is never dropped — canon alone not
+    fitting refuses the call; a 15% + 15% reservation keeps early- and
+    middle-phase evidence in the budget so the profile can still see what
+    changed; and when items were omitted the prompt itself says so and
+    tells the model not to read a missing behavior as change. The Growth
+    window states the reduction every time, e.g. *"Fitted to the Knowledge
+    model's context: 273 of 593 evidence items used. 269 items use lean
+    receipts. 107 sample sets reduced."* Draft validation still resolves
+    cited ids against the full store, so an omitted item can't fail a
+    proposal. Same store, same budget, same view — deterministic.
+  - **Consolidate and capture fit too.** A manual Consolidate whose pool
+    doesn't fit one call runs as consecutive fitted batches (lowest
+    observation id first), applies each reply as it lands, and reports
+    *"3 of 4 batches applied"* — with the known cost that observations in
+    different batches cannot be grouped into one claim. The automatic pass
+    presents at most the smaller of 150 items and what fits. First
+    capture, continuous delta, Backfill and Catch Up fit their message
+    windows up front, trimming from the end each path already trims from,
+    and each cursor is computed from the window actually sent, so a
+    trimmed capture can never skip messages for good. Catch Up's adaptive
+    halving now reacts to a budget refusal the same way it reacts to an
+    output-length error.
+  - **Merge similar claims, reviewed.** A new **Merge similar claims**
+    action beside Consolidate (disabled when no category has two claims)
+    proposes groups of consolidated claims that state the same behavior,
+    one category at a time. Each group shows the original claim texts with
+    their chronology spans, the union's distinct source-message count, and
+    the proposed wording and confidence; groups open rejected, nothing is
+    written until you accept one, and approval re-checks every group
+    against the store before a single checked commit. Claims that show a
+    behavior changing are never merged; claims you edited are excluded
+    (Growth-window claim edits now record an edit time); a claim changed
+    during the call is skipped. Merged claims keep their originals whole,
+    so **Unmerge** restores them exactly, one nesting level at a time —
+    asking first if you edited the merged claim's text — and **Expand**
+    on a merged claim returns the union of all its sources to raw. Merge
+    history survives NPC identity merges, raw deletions, backup restore
+    and id minting; damaged history is quarantined by the evidence schema
+    rather than trusted.
+  - **A consolidation reply that repeats itself no longer stores the
+    repeats.** Two replies on a long-running chat each listed their claims
+    twice and every copy was stored — the source of hundreds of measured
+    "exact duplicates". A claim repeated within one reply now keeps a
+    single copy with the extra sources folded into it; the count is
+    reported on the Consolidate result and logged as
+    `consolidation_repeats_folded`. Copies already in a store can be
+    listed with `MWT.evidence.repeatedClaims()` and previewed or removed
+    with `removeRepeatedClaims()`, and the Overview reports them as a
+    finding.
+  - **The windowed Knowledge calls fit as well.** Scan, 🔄 Update,
+    📋 Enrich, 🎯 Fields refresh, State update and relationship extraction
+    fit their recent-message window the same way: whole messages go
+    oldest-first, optional chronicle yields before world state, and the
+    parts each call exists to change (the entry, roster, scan projections,
+    refresh fields) are never dropped. Manual calls keep at least 10
+    messages; an automatic call never fits below twice its cadence, so
+    messages between runs cannot be silently skipped; and when even the
+    minimum doesn't fit, the call is refused with nothing sent. The status
+    line — and the staging card for reviewed results — states the
+    reduction, including "no new info" results, since 22 messages and 50
+    are different findings: *"Fitted to the Knowledge model's context: 22
+    of 50 messages used; chronicle left out."* A wrong-shape retry refits
+    its prompt (reminder included) and never sends more messages than the
+    first attempt; an automatic refusal toasts once per call type per chat
+    until a run of that type succeeds; and Enrich's prompt now describes
+    the entry and messages provided instead of claiming the full chat
+    history.
+  - Full contract: [docs/GROWTH_INPUT_BUDGET_SCOPE.md](docs/GROWTH_INPUT_BUDGET_SCOPE.md).
+    Automated coverage in `test/growth_input_budget.test.js`,
+    `test/growth_input_budget_settings.test.js`,
+    `test/growth_batch_budget.test.js`, `test/growth_response_shape.test.js`,
+    `test/growth_merge.test.js`, `test/growth_merge_ui.test.js`,
+    `test/consolidation_repeats.test.js`, `test/knowledge_window_budget.test.js`,
+    and `test/auto_consolidation.test.js`.
+
 ## [2.20.1]
 
 ### Added
