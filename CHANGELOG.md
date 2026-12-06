@@ -12,6 +12,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > **v1.4.23** onward are written as releases happen. For commit-level detail,
 > browse `git log` or the GitHub compare links at the bottom of this file.
 
+## [2.22.0]
+
+### Added
+
+- **🗺️ Story Planner: Recent Story Window.** A new Story Planner setting
+  decides how much recent chat the planner reads. It was fixed at 30,000
+  characters (about 7.5k tokens), which at 3,300-character replies and
+  500-character user messages is only about 14 messages: roughly one scene.
+  Arcs built on one scene tend to extend that scene instead of picking up
+  threads set up earlier.
+  - **Standard** — 30,000 characters, about 7.5k tokens, up to 40 messages.
+    The default, and unchanged, so 32k-context local models are unaffected.
+  - **Extended** — 60,000 characters, about 15k tokens, up to 80 messages.
+  - **Large** — 90,000 characters, about 22k tokens, up to 120 messages.
+  - Characters are counted after trackers and other `<details>` blocks are
+    stripped, as before. The message cap grows with the window so Large is
+    not held at Standard's 40 messages.
+  - Applies to full-plan, scoped and single-arc generation. Check progress
+    keeps its own window.
+- **🗺️ Story Planner: Chronicle Entries.** The planner now reads the **2**
+  most recent Chronicle entries by default instead of only the newest, and a
+  new setting chooses 1, 2 or 3. Entries don't overlap — each summarizes the
+  messages since the one before — so every extra entry reaches an earlier
+  stretch of the story, with its open loops. Measured in test chats, a
+  regular entry runs 400–800 words (about 2,500–5,100 characters, or
+  600–1,300 tokens) and a consolidated one reached 1,821 words (11,552
+  characters, about 2,900 tokens). The same 40 messages as raw chat would
+  cost about 19k tokens.
+  - **Cost of the new default:** one more entry than before, so about
+    1,000 tokens more per request, or about 3,000 when that entry is a
+    consolidation. A request that used to total about 32,300 tokens lands
+    around 33,500–35,000; on a backend with exactly 32,768 tokens of context,
+    choose **Most recent only** for the old size.
+  - Entries go in oldest first, labelled, with a lead telling the model that
+    a later entry supersedes an earlier one. With one entry the block reads
+    exactly as before.
+  - The newest entry is always sent whole. An older entry goes in whole if
+    it is within 16,000 characters, which clears Chronicle's own 2,000-word
+    entry limit, so regular and consolidated entries both fit. One over it
+    (an unusually large merge, or a pasted manual entry) is left out with
+    everything older, and the prompt states how many were.
+  - Custom full-plan templates get the chosen entries through
+    `{{lastChronicle}}`.
+- **What each planner request carried** is now logged to the browser console
+  (`[MWT:StoryPlanner] Context — recent story: … messages, … chars (…
+  window); chronicle: … entries`) and recorded in **Diagnostics → Last
+  request** (`recentStoryWindow`, `recentStoryMessages`, `recentStoryChars`,
+  `chronicleEntries`), so Standard and Extended can be compared on the same
+  chat.
+
+### Changed
+
+- **The planner picks its "most recent" Chronicle entry by the story it
+  covers, not by when it was created.** A consolidated entry keeps its
+  earliest source's creation time but covers through its newest source, so
+  after merging entries that weren't next to each other the planner could
+  read an older entry as the latest. It now uses the same ordering World
+  State already used; that ordering moved to `core/chronicle_context.js` and
+  Chronicle reads it from there.
+- **Single-arc actions' Chronicle block is now `<recent_chronicle>`** (was
+  `<latest_chronicle>`), matching full-plan generation now that it can hold
+  more than one entry.
+
 ## [2.21.0]
 
 ### Added

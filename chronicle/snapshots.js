@@ -20,6 +20,7 @@ import { captureSceneAnchorBaseline, updateSceneAnchor } from '../world_state/sc
 // Part 6 (§7.4) pause guard. Direct import (not the barrel) so the REAL
 // pause singleton is read even under the test barrel→stub alias.
 import { isStorePausedForCurrentScope } from '../core/schema_status.js';
+import { chronicleTimelineOrder } from '../core/chronicle_context.js';
 import { chronicleSchema } from './schema.js';
 
 import { CHRONICLE_SYSTEM_PROMPT, CONSOLIDATE_SYSTEM_PROMPT, CONSOLIDATE_CLOSING, buildChronicleUserContent } from './prompts.js';
@@ -49,36 +50,13 @@ function extractSceneAnchor(text) {
     };
 }
 
-// When an entry's coverage ends. A consolidated entry takes its EARLIEST
-// source's createdAt (its display slot) but covers through its LATEST source,
-// so it ranks by the newest source it merged. The trash keeps every live
-// consolidation's sources, nested merges included (retainChronicleTrash).
-function coveredThroughMs(entry, trashById, seen = new Set()) {
-    const created = new Date(entry?.createdAt).getTime();
-    let latest = Number.isFinite(created) ? created : -Infinity;
-    for (const id of Array.isArray(entry?._consolidatedFrom) ? entry._consolidatedFrom : []) {
-        const source = trashById.get(id);
-        if (!source || seen.has(id)) continue;
-        seen.add(id);
-        latest = Math.max(latest, coveredThroughMs(source, trashById, seen));
-    }
-    return latest;
-}
-
 /**
  * Entries oldest first by when their coverage ends: the order World State
- * reads "newest" from. Message indices cannot order entries, because
- * condensing (ILS summaries) and bulk deletes renumber the chat, so every entry
- * written afterwards records lower indices than the older ones.
+ * reads "newest" from. The ordering lives in core/chronicle_context.js so the
+ * Story Planner picks its "most recent" entries by the same rule.
  */
 function timelineOrder(snapshots) {
-    const trash = getChronicleData()._deletedBin || [];
-    const trashById = new Map(trash.map(entry => [entry?.id, entry]));
-    return snapshots
-        .map((entry, position) => ({ entry, position, at: coveredThroughMs(entry, trashById) }))
-        // Ties keep list order. Compared explicitly: -Infinity - -Infinity is NaN.
-        .sort((a, b) => (a.at === b.at ? a.position - b.position : a.at < b.at ? -1 : 1))
-        .map(item => item.entry);
+    return chronicleTimelineOrder(snapshots, getChronicleData()._deletedBin || []);
 }
 
 function acceptedSourceRanges() {

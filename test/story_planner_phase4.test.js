@@ -85,7 +85,7 @@ describe('Story Planner Phase 4 — targeted proposal model', () => {
         expect(request.userContent).not.toContain('This newest turn remains unstable.');
         expect(request.userContent).toContain('<factual_world_state>');
         expect(request.userContent).not.toContain('Secret hook');
-        expect(request.userContent).toContain('<latest_chronicle>');
+        expect(request.userContent).toContain('<recent_chronicle>');
         expect(request.userContent).toContain('<direction_hint>');
         expect(request.userContent).toContain('<story_palette>');
         expect(request.userContent).toContain('Cast policy — established cast only');
