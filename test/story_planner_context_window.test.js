@@ -65,7 +65,7 @@ describe('settings resolvers', () => {
 
     test('each larger window raises the message cap with the character budget', () => {
         expect(RECENT_STORY_WINDOWS.map(w => [w.key, w.chars, w.messages])).toEqual([
-            ['standard', 30000, 40], ['extended', 60000, 80], ['large', 90000, 120],
+            ['standard', 30000, 40], ['extended', 60000, 80], ['large', 90000, 120], ['extralarge', 180000, 160],
         ]);
     });
 

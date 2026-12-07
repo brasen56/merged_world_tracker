@@ -59,6 +59,7 @@ export const RECENT_STORY_WINDOWS = Object.freeze([
     Object.freeze({ key: 'standard', label: 'Standard', chars: 30000, messages: 40, tokens: '~7.5k' }),
     Object.freeze({ key: 'extended', label: 'Extended', chars: 60000, messages: 80, tokens: '~15k' }),
     Object.freeze({ key: 'large', label: 'Large', chars: 90000, messages: 120, tokens: '~22k' }),
+    Object.freeze({ key: 'extralarge', label: 'Extra Large', chars: 180000, messages: 160, tokens: '~30k' }),
 ]);
 
 /** The saved recent-story window, or Standard for an unknown value. */
