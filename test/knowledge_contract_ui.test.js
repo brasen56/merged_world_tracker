@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import { knowledgeWindowNotice } from '../knowledge/input_budget.js';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { resolve } from 'node:path';
@@ -29,7 +30,7 @@ describe('Knowledge contract UI', () => {
         modal.querySelector('.kt-dfr-run').addEventListener = (_event, fn) => { handler = fn; };
         const rejections = rejected.map(field => ({ ...rejection, field }));
         const c = {
-            acceptedRefreshFields, contractRejectionSummary, FIELD_CONTRACT_BY_KEY,
+            acceptedRefreshFields, contractRejectionSummary, FIELD_CONTRACT_BY_KEY, knowledgeWindowNotice,
             getVectFoxHistoryStatus: () => ({ available: false, reason: 'not loaded' }),
             extractDossierFieldValues: () => ({}),
             ktSetStatus: vi.fn(), recordDossierFieldRefresh: vi.fn(),
@@ -65,10 +66,11 @@ describe('Knowledge contract UI', () => {
     test('staged rejection reasons remain visible and HTML-escaped', () => {
         const c = { GROWTH_ITEM_TYPE: 'growth-dossier', escapeHtml: text => String(text).replaceAll('<', '&lt;').replaceAll('>', '&gt;') };
         loadFunction('function renderDetailForItem(', 'function wireStagingEvents(', c);
-        const html = c.renderDetailForItem({ name: 'Mara', proposedContent: 'safe', contractRejections: [{ field: '<role>', reason: '<script>bad</script>' }] });
+        const html = c.renderDetailForItem({ name: 'Mara', proposedContent: 'safe', inputFitNotice: '22 of 50 messages used; <chronicle> left out', contractRejections: [{ field: '<role>', reason: '<script>bad</script>' }] });
         expect(html).toContain('Rejected model values');
         expect(html).toContain('&lt;role&gt;');
         expect(html).not.toContain('<script>');
+        expect(html).toContain('22 of 50 messages used; &lt;chronicle&gt; left out');
     });
 
     test('history preview is required and supporting references survive staging', async () => {
@@ -85,7 +87,7 @@ describe('Knowledge contract UI', () => {
         modal.querySelector('.kt-dfr-run').addEventListener = (_event, fn) => { run = fn; };
         modal.querySelector('.kt-dfr-history-preview').addEventListener = (_event, fn) => { preview = fn; };
         const evidence = { events: [{ event_ref: '<evidence>' }], fields: ['background'] };
-        const c = { acceptedRefreshFields, contractRejectionSummary, console,
+        const c = { acceptedRefreshFields, contractRejectionSummary, knowledgeWindowNotice, console,
             sanitizeDossierRefreshFields: fields => ({ requested: fields }),
             getVectFoxHistoryStatus: () => ({ available: true, status: { available_collections: [] } }),
             getUserNames: () => new Set(['Alex']), HISTORY_FIELDS: ['background'],
@@ -134,7 +136,7 @@ describe('Knowledge contract UI', () => {
         modal.querySelector('.kt-dfr-run').addEventListener = (_event, fn) => { handler = fn; };
         const currentContent = `Personality: ${'x'.repeat(1400)}`;
         const c = {
-            acceptedRefreshFields, contractRejectionSummary, FIELD_CONTRACT_BY_KEY,
+            acceptedRefreshFields, contractRejectionSummary, FIELD_CONTRACT_BY_KEY, knowledgeWindowNotice,
             getVectFoxHistoryStatus: () => ({ available: false, reason: 'not loaded' }),
             extractDossierFieldValues: () => ({ personality: 'x'.repeat(1400) }),
             ktSetStatus: vi.fn(), recordDossierFieldRefresh: vi.fn(), setControlBusy: vi.fn(),

@@ -1,3 +1,5 @@
+import { clearAutoBudgetRefusal, notifyAutoBudgetRefusal } from './auto_budget_notice.js';
+import { knowledgeWindowNotice } from './input_budget.js';
 /**
  * knowledge/index.js — Public API barrel for the Knowledge module.
  *
@@ -330,6 +332,14 @@ export function onMessageReceived({ countMessage = true } = {}) {
             }
             // No toast for "attempted but found nothing" — that's the quiet
             // no-op path. Errors (above) are the exception.
+
+            // Auto-consolidation (opt-in): the capture changed the raw pool,
+            // so this is the moment to check whether any NPC crossed its
+            // backlog threshold. Fire-and-forget — the driver gates itself,
+            // serializes per NPC, and reports through its own toasts.
+            import('./auto_consolidation.js')
+                .then(({ maybeRunAutoConsolidation }) => maybeRunAutoConsolidation('auto-capture'))
+                .catch(err => console.warn('[MWT:Knowledge] Auto-consolidation check failed:', err?.message || err));
         }).catch(async err => {
             // Coordinator cancellation (TODO §1): chat changed mid-run (or an
             // explicit cancel) and runContinuousCaptureAll rethrew to stop the
@@ -395,9 +405,11 @@ export function onMessageReceived({ countMessage = true } = {}) {
                         // Coordinator classification (TODO §1): the counter-
                         // driven auto-update is background work.
                         const result = await runStateUpdate(name, info.uid, { trigger: 'auto' });
+                        clearAutoBudgetRefusal('state update', scopeBefore, name);
                         if (result.unchanged) { bumpStateTrackerTimestamp(name); continue; }
                         const stagingItem = {
                             id: `auto-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, type: 'state', action: 'update', name, data: {},
+                            inputFitNotice: knowledgeWindowNotice(result),
                             proposedContent: result.merged, existingContent: result.currentContent,
                             mergedContent: result.merged, keywords: [name], uid: info.uid,
                         };
@@ -409,6 +421,8 @@ export function onMessageReceived({ countMessage = true } = {}) {
                                 // Preserve the user's manual edits; only refresh metadata.
                                 stagingItem.id = existing.id;
                                 stagingItem.edited = true;
+                                stagingItem.inputFitNotice = existing.inputFitNotice;
+                                stagingItem.supersededContent = existing.supersededContent;
                                 stagingItem.mergedContent = existing.mergedContent;
                                 stagingItem.proposedContent = existing.mergedContent || existing.proposedContent;
                                 stagingItem.existingContent = existing.existingContent ?? stagingItem.existingContent;
@@ -419,7 +433,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                                 const outgoingContent = existing.mergedContent || existing.proposedContent;
                                 stagingItem.id = existing.id;
                                 stagingItem.supersededContent = outgoingContent
-                                    ? [...priorSuperseded, { content: outgoingContent, timestamp: Date.now() }]
+                                    ? [...priorSuperseded, { content: outgoingContent, inputFitNotice: existing.inputFitNotice, timestamp: Date.now() }]
                                     : priorSuperseded;
                             }
                             state.stagingItems[existingIdx] = stagingItem;
@@ -438,6 +452,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                             console.log(`[MWT:Knowledge] Auto-update "${name}" cancelled (coordinator) — discarded.`);
                             return;
                         }
+                        notifyAutoBudgetRefusal('state update', err, scopeBefore, name);
                         console.warn(`[MWT:Knowledge] Auto-update "${name}" failed:`, err.message);
                     }
                 }
@@ -456,6 +471,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                     // manual foreground call the user-generation policy cannot
                     // hold.
                     const result = await runScan({ trigger: 'auto' });
+                    clearAutoBudgetRefusal('scan', scopeBefore);
                     // Re-check chat identity after the long API await. A chat
                     // switch mid-scan means these results belong to the old
                     // chat and must not be written into the new chat's staging
@@ -494,6 +510,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                         console.log('[MWT:Knowledge] Auto-scan cancelled (coordinator) — discarded.');
                         return;
                     }
+                    notifyAutoBudgetRefusal('scan', err, scopeBefore);
                     console.warn('[MWT:Knowledge] Auto-scan failed:', err.message);
                 }
             }
@@ -510,6 +527,7 @@ export function onMessageReceived({ countMessage = true } = {}) {
                     // auto-scan above — the cadence-driven extract is
                     // background work.
                     const extract = await runRelationshipExtract({ trigger: 'auto' });
+                    clearAutoBudgetRefusal('relationship extract', scopeBefore);
                     // Re-check scope after the API round-trip.
                     if (!assertSameScope(scopeBefore).ok) {
                         console.log('[MWT:Knowledge] Relationship extract discarded — chat changed during API call.');
@@ -566,7 +584,9 @@ export function onMessageReceived({ countMessage = true } = {}) {
                     }
                     console.warn('[MWT:Knowledge] Relationship extract failed:', err.message);
                     const { notify } = await import('../core/index.js');
-                    notify('Knowledge Tracker', `🔗 Relationship logging failed: ${err.message}`, 'error');
+                    if (!notifyAutoBudgetRefusal('relationship extract', err, scopeBefore)) {
+                        notify('Knowledge Tracker', `🔗 Relationship logging failed: ${err.message}`, 'error');
+                    }
                 }
             }
         } finally { state.isRunning = false; document.dispatchEvent(new CustomEvent('mwt:busy-changed')); }

@@ -11,10 +11,14 @@ import {
     resolveApiCall, normaliseOutput, parseJsonLenient,
     getWorldStateFactual, getLatestChronicleEntry,
     stripNonNarrative, getStableHistoryEnd,
-    isCancellation, notify, record,
+    isCancellation, notify, record, estimateTokens,
 } from '../core/index.js';
 
-import { buildScanSystemPrompt, STATE_UPDATE_PROMPT, NPC_UPDATE_PROMPT, DOSSIER_UPDATE_PROMPT, DOSSIER_ENRICH_PROMPT, DOSSIER_FIELD_REFRESH_PROMPT } from './prompts.js';
+import {
+    buildScanSystemPrompt, STATE_UPDATE_PROMPT, NPC_UPDATE_PROMPT, DOSSIER_UPDATE_PROMPT, DOSSIER_ENRICH_PROMPT, DOSSIER_FIELD_REFRESH_PROMPT,
+    SCAN_RESPONSE, NPC_UPDATE_RESPONSE, DOSSIER_ENRICH_RESPONSE, DOSSIER_FIELD_REFRESH_RESPONSE, buildRetryReminder,
+} from './prompts.js';
+import { assertResponseShape, retryReasonFor, wrapFlatFieldsAnswer } from './response_shape.js';
 import { getSettings, hasValidSettings } from './settings.js';
 import {
     TRACKER_SENTINEL,
@@ -37,6 +41,8 @@ import { validateHistoryRecords } from '../schema/secondary.js';
 // schema-event surface is used even under the test barrel→stub alias.
 import { recordSchemaEvent, schemaEventForSeverity } from '../core/schema_status.js';
 import { captureHistoryContext, prepareVectFoxHistory, validateVectFoxHistory, assertVectFoxHistory, HISTORY_PROMPT } from './vectfox_history.js';
+import { measureKnowledgeInput, assertKnowledgeInputBudget, addKnowledgeOverflowHint, createKnowledgeWindow } from './input_budget.js';
+import { captureScope, scopeStillCurrent } from '../core/scope.js';
 
 // ─── World-info import (side-effect) ────────────────────────────────────────
 
@@ -350,34 +356,48 @@ export function getHistory(uid, lorebook = getLorebookName()) {
 // ─── Message helpers ─────────────────────────────────────────────────────────
 
 export function getRecentMessages(count = 50) {
+    const lines = getRecentMessageLines(count).filter(Boolean);
+    return lines.length ? lines.join('\n') : null;
+}
+
+// Empty/system slots retain the original window's slot-based cadence minimum.
+export function getRecentMessageLines(count = 50) {
     const chat = getChat();
-    if (!chat || !chat.length) return null;
     const end = getStableHistoryEnd(chat);
-    const slice = chat.slice(Math.max(0, end - count), end);
-    const filtered = slice.filter(m => m.mes && !m.is_system);
-    if (!filtered.length) return null;
-    // Strip non-narrative blocks (preset trackers, old chatter, time tags)
-    // so tracker secrets don't launder into knowledge scan context.
-    // Off-Screen Events blocks are stripped TOO (preserveOffScreen:false):
-    // the Knowledge prompts carry no actor/witness partition rules for that
-    // sealed log, so an unwitnessed off-screen event mentioning a tracked
-    // NPC must never be recorded as knowledge that NPC learned.
-    return filtered.map(m => {
+    return (chat || []).slice(Math.max(0, end - count), end).map(m => {
+        if (!m.mes || m.is_system) return '';
         const name = m.is_user ? (m.name || 'User') : (m.name || 'Assistant');
-        return `${name}: ${stripNonNarrative(m.mes, { preserveOffScreen: false })}`;
-    }).join('\n');
+        const text = stripNonNarrative(m.mes, { preserveOffScreen: false });
+        return `${name}: ${text}`;
+    });
 }
 
 // ─── API fetch (delegates to shared core) ────────────────────────────────────
 
-export async function ktFetchFromApi(systemPrompt, userContent, { retries = 1, trigger = null, signal = null, requestDiagnostics } = {}) {
-    const resolved = resolveApiCall({ moduleSettings: getSettings() });
+export async function ktFetchFromApi(systemPrompt, userContent, { retries = 1, trigger = null, signal = null, requestDiagnostics: callerDiagnostics, windowFit = null } = {}) {
+    const scope = captureScope();
+    const settings = getSettings();
+    const requestDiagnostics = { ...callerDiagnostics, ...await measureKnowledgeInput(systemPrompt, userContent, settings, estimateTokens), ...(windowFit || {}) };
+    // Counting precedes coordinator registration, so a chat switch cannot yet
+    // cancel a queued job. Guard preparation even without a caller signal.
+    if (signal?.aborted || !scopeStillCurrent(scope).ok) {
+        const error = new Error('The Knowledge request was cancelled.');
+        error.name = 'AbortError';
+        throw error;
+    }
+    assertKnowledgeInputBudget(requestDiagnostics, { trigger });
+    const resolved = resolveApiCall({ moduleSettings: settings });
     // `trigger` rides down to the coordinator (TODO §1) so auto scans classify
     // as background work and the api-call telemetry names the cause. `signal`
     // (Phase 4: the cleanup review's Cancel button) is composed with the
     // coordinator's own job signal inside core/api.js — the transport just
     // consumes the single signal it receives.
-    return resolved.fetchFn({ systemPrompt, userContent, settings: resolved.settings, retries, trigger, signal, requestDiagnostics });
+    try {
+        return await resolved.fetchFn({ systemPrompt, userContent, settings: resolved.settings, retries, trigger, signal, requestDiagnostics });
+    } catch (error) {
+        if (!isCancellation(error)) addKnowledgeOverflowHint(error, requestDiagnostics.contextLimit);
+        throw error;
+    }
 }
 
 // ─── Lorebook CRUD ───────────────────────────────────────────────────────────
@@ -1537,10 +1557,11 @@ export async function runScan({ trigger = null } = {}) {
     const dossierMode = settings.dossierMode === true;
     const registry = getRegistry();
     const knownNames = Object.keys(registry).filter(name => registry[name].uid !== null && registry[name].uid !== undefined);
-    const recentMessages = getRecentMessages();
+    const messageLines = getRecentMessageLines();
     const worldState = getWorldStateFactual();
     const chronicle = getLatestChronicleEntry();
-    if (!recentMessages) throw new Error('No recent messages to scan.');
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages to scan.');
+    const window = createKnowledgeWindow(messageLines, { worldState, chronicle }, { trigger, cadence: getSettings().npcAutoScanEveryN });
 
     // Include bounded existing major entries: dossier scans can fill missing
     // fields. Compact scans only see an entry whose Personality/Voice lines
@@ -1579,27 +1600,34 @@ export async function runScan({ trigger = null } = {}) {
         ? getUserNames({ lower: false })
         : getPlayerNames({ lower: false, includeFirstChat: true });
     const playerSection = playerNames.size > 0 ? `<player_names_exclude>\n${[...playerNames].map(n => `- ${n}`).join('\n')}\n</player_names_exclude>` : '';
-    const userContent = [knownSection, '', playerSection, '', worldState ? `<world_state>\n${worldState}\n</world_state>` : '', '', chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '', '', '<recent_messages>', recentMessages, '</recent_messages>', '', '='.repeat(60), 'Scan for NPCs. Output only JSON.'].filter(s => s !== null && s !== '').join('\n');
+    const buildContent = (recentMessages, context) => [knownSection, '', playerSection, '', context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '', '', context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '', '', '<recent_messages>', recentMessages, '</recent_messages>', '', '='.repeat(60), `Scan for NPCs. ${SCAN_RESPONSE.reminder}`].filter(s => s !== null && s !== '').join('\n');
     // The cast rule is composed into the SYSTEM prompt rather than added as a
     // user-turn note — the rule it replaces is categorical, and a contradicting
     // note in the user turn loses to it. See buildScanSystemPrompt.
     const systemPrompt = buildScanSystemPrompt({ dossier: dossierMode, trackMainCharAsNpc: trackMain });
 
     // Attempt the scan up to two times. If the first response fails to parse
-    // (typically because it was truncated by max_tokens), retry once — the
-    // model often succeeds on a second pass, and parseJsonLenient will salvage
-    // many truncated responses anyway.
+    // (typically because it was truncated by max_tokens) or parses with the
+    // wrong top-level keys, retry once with the reason appended — the model
+    // often succeeds on a second pass, and parseJsonLenient will salvage many
+    // truncated responses anyway.
     let lastErr = null;
     let lastPreview = '';
     for (let attempt = 1; attempt <= 2; attempt++) {
-        const raw = await ktFetchFromApi(systemPrompt, userContent, { trigger });
+        const content = await window.fit(systemPrompt, (messages, context) => {
+            const base = buildContent(messages, context);
+            return attempt === 1 ? base : `${base}\n\n${buildRetryReminder(retryReasonFor(lastErr), SCAN_RESPONSE)}`;
+        });
+        const raw = await ktFetchFromApi(systemPrompt, content, { trigger, windowFit: window.metadata() });
         const cleaned = normaliseOutput(raw);
         try {
             const result = parseJsonLenient(cleaned);
+            // Valid JSON under invented keys used to read as "no NPCs found".
+            assertResponseShape(result, SCAN_RESPONSE, { op: 'scan', attempt });
             const playerSet = new Set([...playerNames].map(n => n.toLowerCase()));
             const notPlayer = (entry) => entry && entry.name && !playerSet.has(String(entry.name).toLowerCase());
             return {
-                dossierMode,
+                ...window.metadata(), dossierMode,
                 new_minor: Array.isArray(result.new_minor) ? result.new_minor.filter(notPlayer) : [],
                 new_major: Array.isArray(result.new_major) ? result.new_major.filter(notPlayer) : [],
                 update_minor: Array.isArray(result.update_minor) ? result.update_minor.filter(notPlayer) : [],
@@ -1608,11 +1636,11 @@ export async function runScan({ trigger = null } = {}) {
         } catch (err) {
             lastErr = err;
             lastPreview = cleaned.slice(0, 120);
-            console.warn(`[MWT:Knowledge] Scan JSON parse failed (attempt ${attempt}): ${err.message}. Preview: "${lastPreview}"`);
+            console.warn(`[MWT:Knowledge] Scan response rejected (attempt ${attempt}): ${err.message}. Preview: "${lastPreview}"`);
             if (attempt < 2) continue;
         }
     }
-    throw new Error(`Model did not return valid JSON after 2 attempts. Last error: ${lastErr?.message || 'unknown'}. Preview: "${lastPreview}"`);
+    throw new Error(`Model did not return the expected JSON after 2 attempts. Last error: ${lastErr?.message || 'unknown'}. Preview: "${lastPreview}"`);
 }
 
 // ─── State update ────────────────────────────────────────────────────────────
@@ -1622,17 +1650,18 @@ export async function runStateUpdate(name, uid, { trigger = null } = {}) {
     const loaded = await loadStateTrackerEntry(uid);
     if (!loaded) throw new Error(`Could not load state entry for "${name}".`);
     if (!loaded.comment.startsWith(TRACKER_SENTINEL)) throw new Error(`UID ${uid} missing sentinel.`);
-    const recentMessages = getRecentMessages();
-    if (!recentMessages) throw new Error('No recent messages.');
+    const messageLines = getRecentMessageLines();
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages.');
+    const window = createKnowledgeWindow(messageLines, {}, { trigger, cadence: getSettings().autoTriggerEveryN });
     let lastError = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
-        const userContent = attempt === 1
+        const userContent = await window.fit(STATE_UPDATE_PROMPT, (recentMessages) => attempt === 1
             ? [`<entity>${name}</entity>`, '', '<current_entry>', loaded.content, '</current_entry>', '', '<recent_messages>', recentMessages, '</recent_messages>', '', 'Output the updated entry.'].join('\n')
-            : [`<entity>${name}</entity>`, '', '<current_entry>', loaded.content, '</current_entry>', '', '<recent_messages>', recentMessages, '</recent_messages>', '', `<previous_attempt_rejected>Reason: ${lastError}</previous_attempt_rejected>`, '', 'Try again. Output ONLY the updated entry.'].join('\n');
-        const raw = await ktFetchFromApi(STATE_UPDATE_PROMPT, userContent, { trigger });
+            : [`<entity>${name}</entity>`, '', '<current_entry>', loaded.content, '</current_entry>', '', '<recent_messages>', recentMessages, '</recent_messages>', '', `<previous_attempt_rejected>Reason: ${lastError}</previous_attempt_rejected>`, '', 'Try again. Output ONLY the updated entry.'].join('\n'));
+        const raw = await ktFetchFromApi(STATE_UPDATE_PROMPT, userContent, { trigger, windowFit: window.metadata() });
         const cleaned = normaliseOutput(raw);
         const validation = validateStateOutput(loaded.content, cleaned);
-        if (validation.ok) return { currentContent: loaded.content, merged: cleaned, unchanged: cleaned.trim() === loaded.content.trim(), attempts: attempt };
+        if (validation.ok) return { ...window.metadata(), currentContent: loaded.content, merged: cleaned, unchanged: cleaned.trim() === loaded.content.trim(), attempts: attempt };
         lastError = validation.reason;
     }
     throw new Error(`Output validation failed: ${lastError}`);
@@ -1645,10 +1674,11 @@ export async function runNpcUpdate(name, uid) {
     const rawContent = await loadEntryContent(uid, name);
     if (!rawContent) throw new Error(`Could not load entry for "${name}".`);
     const currentContent = stripRelationshipBlock(rawContent);
-    const recentMessages = getRecentMessages();
+    const messageLines = getRecentMessageLines();
     const worldState = getWorldStateFactual();
-    if (!recentMessages) throw new Error('No recent messages.');
-    const userContent = [`<entity>${name}</entity>`, `<current_entry>\n${currentContent}\n</current_entry>`, '', worldState ? `<world_state>\n${worldState}\n</world_state>` : '', '', '<recent_messages>', recentMessages, '</recent_messages>', '', '='.repeat(60), `Identify new info about ${name}. Output only JSON.`].filter(Boolean).join('\n');
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages.');
+    const window = createKnowledgeWindow(messageLines, { worldState }, {});
+    const buildContent = (recentMessages, context) => [`<entity>${name}</entity>`, `<current_entry>\n${currentContent}\n</current_entry>`, '', context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '', '', '<recent_messages>', recentMessages, '</recent_messages>', '', '='.repeat(60), `Identify new info about ${name}. ${NPC_UPDATE_RESPONSE.reminder}`].filter(Boolean).join('\n');
     // Use the dossier update prompt when the existing entry is a dossier, or
     // when dossier mode is enabled in settings (so new fields get captured).
     const settings = getSettings();
@@ -1657,18 +1687,21 @@ export async function runNpcUpdate(name, uid) {
 
     // Retry loop — mirrors runStateUpdate's 2-attempt pattern. A single
     // truncated response (max_tokens cut off) would throw from
-    // parseJsonLenient with no recovery; the retry gives the model a second
-    // chance to produce valid JSON.
+    // parseJsonLenient with no recovery, and valid JSON under invented keys
+    // used to read as "No new info"; the retry tells the model which of the
+    // two happened and restates the shape.
     let lastError = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
         let raw, cleaned, result;
         try {
-            const fetchContent = attempt === 1
-                ? userContent
-                : userContent + `\n\n[REMINDER: Your previous response was truncated or invalid JSON. Output ONLY valid JSON, no prose.]`;
-            raw = await ktFetchFromApi(systemPrompt, fetchContent);
+            const fetchContent = await window.fit(systemPrompt, (messages, context) => {
+                const base = buildContent(messages, context);
+                return attempt === 1 ? base : `${base}\n\n${buildRetryReminder(retryReasonFor(lastError), NPC_UPDATE_RESPONSE)}`;
+            });
+            raw = await ktFetchFromApi(systemPrompt, fetchContent, { windowFit: window.metadata() });
             cleaned = normaliseOutput(raw);
             result = parseJsonLenient(cleaned);
+            assertResponseShape(result, NPC_UPDATE_RESPONSE, { op: 'npc_update', attempt });
         } catch (err) {
             // Coordinator cancellation (TODO §1): an aborted/retired call must
             // be rethrown immediately, never retried. A retry would submit a
@@ -1677,11 +1710,18 @@ export async function runNpcUpdate(name, uid) {
             // prompt after the user already switched. isCancellation() covers
             // both the coordinator's marked JobCancelledError and the native
             // AbortError a mid-wire abort produces.
-            if (isCancellation(err)) throw err;
+            //
+            // A _noRetry error is final too: the input guard refuses before
+            // anything is sent (input_budget.js), and the transport marks the
+            // replies a retry cannot fix (4xx, bad URL, no content). The
+            // reminder only inflates a prompt that was already too large, and
+            // "did not return the expected JSON" misreports a request that was
+            // never sent.
+            if (isCancellation(err) || err?._noRetry) throw err;
             lastError = err;
-            console.warn(`[MWT:Knowledge] runNpcUpdate JSON parse failed (attempt ${attempt}): ${err.message}`);
+            console.warn(`[MWT:Knowledge] runNpcUpdate response rejected (attempt ${attempt}): ${err.message}`);
             if (attempt < 2) continue;
-            throw new Error(`Model did not return valid JSON after 2 attempts. Last error: ${lastError?.message || 'unknown'}`);
+            throw new Error(`Model did not return the expected JSON after 2 attempts. Last error: ${lastError?.message || 'unknown'}`);
         }
 
         // Shared three-state ownership, including the legacy upgrade lock.
@@ -1710,6 +1750,7 @@ export async function runNpcUpdate(name, uid) {
             ? buildUpdatedDossierContent(currentContent, safeFields, safeKnowledge)
             : buildUpdatedMajorContent(currentContent, safeFields, safeKnowledge);
         return {
+            ...window.metadata(),
             currentContent, merged, fields: safeFields, newKnowledge: safeKnowledge, dossierMode: useDossier,
             ...(contractRejections.length > 0 ? { contractRejections } : {}),
         };
@@ -1720,7 +1761,7 @@ export async function runNpcUpdate(name, uid) {
 
 /**
  * Enrich a single NPC's entry to a complete dossier. Loads the existing entry,
- * sends it with full chat history to DOSSIER_ENRICH_PROMPT, and produces a
+ * sends it with a fitted recent-message window to DOSSIER_ENRICH_PROMPT, and produces a
  * staging item with the fully-filled dossier content.
  *
  * Unlike runNpcUpdate (which only captures *changes*), this function asks the
@@ -1736,48 +1777,52 @@ export async function runNpcEnrich(name, uid) {
     const rawContent = await loadEntryContent(uid, name);
     if (!rawContent) throw new Error(`Could not load entry for "${name}".`);
     const currentContent = stripRelationshipBlock(rawContent);
-    const recentMessages = getRecentMessages(50);
+    const messageLines = getRecentMessageLines(50);
     const worldState = getWorldStateFactual();
     const chronicle = getLatestChronicleEntry();
-    if (!recentMessages) throw new Error('No recent messages.');
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages.');
+    const window = createKnowledgeWindow(messageLines, { worldState, chronicle }, {});
 
-    const userContent = [
+    const buildContent = (recentMessages, context) => [
         `<entity>${name}</entity>`,
         `<current_entry>\n${currentContent}\n</current_entry>`,
         '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
-        chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
+        context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '',
         '',
         '<recent_messages>',
         recentMessages,
         '</recent_messages>',
         '',
         '='.repeat(60),
-        `Write a COMPLETE dossier for ${name}. Fill every field. Output only JSON.`,
+        `Write a COMPLETE dossier for ${name}. Fill every field. ${DOSSIER_ENRICH_RESPONSE.reminder}`,
     ].filter(Boolean).join('\n');
 
     // Retry loop — mirrors runNpcUpdate and runStateUpdate's 2-attempt pattern.
     // A truncated response (max_tokens cut off) would throw from
-    // parseJsonLenient with no recovery; the retry gives the model a second
-    // chance to produce valid JSON.
+    // parseJsonLenient with no recovery, and a reply without a "fields" object
+    // used to merge as "nothing to fill"; the retry names the problem.
     let lastError = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
         let raw, cleaned, result;
         try {
-            const fetchContent = attempt === 1
-                ? userContent
-                : userContent + `\n\n[REMINDER: Your previous response was truncated or invalid JSON. Output ONLY valid JSON, no prose.]`;
-            raw = await ktFetchFromApi(DOSSIER_ENRICH_PROMPT, fetchContent);
+            const fetchContent = await window.fit(DOSSIER_ENRICH_PROMPT, (messages, context) => {
+                const base = buildContent(messages, context);
+                return attempt === 1 ? base : `${base}\n\n${buildRetryReminder(retryReasonFor(lastError), DOSSIER_ENRICH_RESPONSE)}`;
+            });
+            raw = await ktFetchFromApi(DOSSIER_ENRICH_PROMPT, fetchContent, { windowFit: window.metadata() });
             cleaned = normaliseOutput(raw);
             result = parseJsonLenient(cleaned);
+            assertResponseShape(result, DOSSIER_ENRICH_RESPONSE, { op: 'npc_enrich', attempt });
         } catch (err) {
             // Coordinator cancellation — see runNpcUpdate's catch above: an
-            // aborted call is rethrown, never retried at a fresh epoch.
-            if (isCancellation(err)) throw err;
+            // aborted call is rethrown, never retried at a fresh epoch. A
+            // _noRetry error (the input guard's refusal) is final there too.
+            if (isCancellation(err) || err?._noRetry) throw err;
             lastError = err;
-            console.warn(`[MWT:Knowledge] runNpcEnrich JSON parse failed (attempt ${attempt}): ${err.message}`);
+            console.warn(`[MWT:Knowledge] runNpcEnrich response rejected (attempt ${attempt}): ${err.message}`);
             if (attempt < 2) continue;
-            throw new Error(`Model did not return valid JSON after 2 attempts. Last error: ${lastError?.message || 'unknown'}`);
+            throw new Error(`Model did not return the expected JSON after 2 attempts. Last error: ${lastError?.message || 'unknown'}`);
         }
 
         // Build the complete dossier content from the enrich result. We use the
@@ -1801,6 +1846,7 @@ export async function runNpcEnrich(name, uid) {
         }
         const merged = buildUpdatedDossierContent(currentContent, safeFields, safeKnowledge);
         return {
+            ...window.metadata(),
             currentContent,
             merged,
             fields: safeFields,
@@ -1901,19 +1947,21 @@ export async function runDossierFieldRefresh(name, uid, fieldKeys, options = {})
             || JSON.stringify(history.fields) !== JSON.stringify(requested)) throw new Error('History preview does not match the selected NPC/fields. Preview again.');
         await validateVectFoxHistory(history);
     }
-    const recentMessages = getRecentMessages();
+    const messageLines = getRecentMessageLines();
     const worldState = getWorldStateFactual();
-    if (!recentMessages) throw new Error('No recent messages.');
+    if (!messageLines.some(Boolean)) throw new Error('No recent messages.');
+    const window = createKnowledgeWindow(messageLines, { worldState }, {});
     // Show the model the exact text it is re-deriving — null marks fields the
     // entry doesn't carry yet (the refresh may fill them).
     const currentValues = extractDossierFieldValues(currentContent);
     const refreshBlock = {};
     for (const key of requested) refreshBlock[key] = currentValues[key] ?? null;
-    let userContent = [
+    let historyBlock = '';
+    const buildContent = (recentMessages, context) => [
         `<entity>${name}</entity>`,
         `<current_entry>\n${currentContent}\n</current_entry>`,
         '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
         '',
         '<recent_messages>',
         recentMessages,
@@ -1924,39 +1972,42 @@ export async function runDossierFieldRefresh(name, uid, fieldKeys, options = {})
         '</refresh_fields>',
         '',
         '='.repeat(60),
-        `Refresh ONLY the fields listed in <refresh_fields> for ${name}. Output only JSON.`,
+        `Refresh ONLY the fields listed in <refresh_fields> for ${name}. ${DOSSIER_FIELD_REFRESH_RESPONSE.reminder}`,
+        historyBlock,
     ].filter(Boolean).join('\n');
     if (history) {
         // Escape angle brackets in JSON so retrieved text cannot terminate the data block.
         const json = JSON.stringify({ events: history.events, coverage: history.coverage, selection: history.selection })
             .replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-        userContent += `\n<history_events>\n${json}\n</history_events>`;
+        historyBlock = `\n<history_events>\n${json}\n</history_events>`;
     }
 
     // Retry loop — mirrors runNpcUpdate / runNpcEnrich's 2-attempt pattern. A
-    // truncated response (max_tokens cut off) or a non-object parse gets one
-    // more chance with an explicit reminder appended.
+    // truncated response (max_tokens cut off) or a reply without a "fields"
+    // object gets one more chance, told which of the two happened. A FLAT
+    // reply that mirrors <refresh_fields> ({"agenda": "…"}) is unambiguous and
+    // is wrapped instead of retried (wrapFlatFieldsAnswer).
     let lastError = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
         let raw, cleaned, result;
         try {
-            const fetchContent = attempt === 1
-                ? userContent
-                : userContent + `\n\n[REMINDER: Your previous response was truncated or invalid JSON. Output ONLY valid JSON with just the requested field keys, no prose.]`;
-            raw = await ktFetchFromApi(history ? DOSSIER_FIELD_REFRESH_PROMPT + HISTORY_PROMPT : DOSSIER_FIELD_REFRESH_PROMPT, fetchContent);
+            const fetchContent = await window.fit(DOSSIER_FIELD_REFRESH_PROMPT, (messages, context) => {
+                const base = buildContent(messages, context);
+                return attempt === 1 ? base : `${base}\n\n${buildRetryReminder(retryReasonFor(lastError), DOSSIER_FIELD_REFRESH_RESPONSE)}`;
+            });
+            raw = await ktFetchFromApi(history ? DOSSIER_FIELD_REFRESH_PROMPT + HISTORY_PROMPT : DOSSIER_FIELD_REFRESH_PROMPT, fetchContent, { windowFit: window.metadata() });
             cleaned = normaliseOutput(raw);
-            result = parseJsonLenient(cleaned);
-            if (!result || typeof result !== 'object' || Array.isArray(result)) {
-                throw new Error('response was not a JSON object');
-            }
+            result = wrapFlatFieldsAnswer(parseJsonLenient(cleaned), requested, { op: 'dossier_field_refresh' });
+            assertResponseShape(result, DOSSIER_FIELD_REFRESH_RESPONSE, { op: 'dossier_field_refresh', attempt });
         } catch (err) {
             // Coordinator cancellation — see runNpcUpdate's catch above: an
-            // aborted call is rethrown, never retried at a fresh epoch.
-            if (isCancellation(err)) throw err;
+            // aborted call is rethrown, never retried at a fresh epoch. A
+            // _noRetry error (the input guard's refusal) is final there too.
+            if (isCancellation(err) || err?._noRetry) throw err;
             lastError = err;
-            console.warn(`[MWT:Knowledge] runDossierFieldRefresh JSON parse failed (attempt ${attempt}): ${err.message}`);
+            console.warn(`[MWT:Knowledge] runDossierFieldRefresh response rejected (attempt ${attempt}): ${err.message}`);
             if (attempt < 2) continue;
-            throw new Error(`Model did not return valid JSON after 2 attempts. Last error: ${lastError?.message || 'unknown'}`);
+            throw new Error(`Model did not return the expected JSON after 2 attempts. Last error: ${lastError?.message || 'unknown'}`);
         }
 
         // Scope enforcement (defense in depth): keep ONLY the requested keys —
@@ -1968,9 +2019,8 @@ export async function runDossierFieldRefresh(name, uid, fieldKeys, options = {})
         // Phase 1 seam S5: the shared field contract — an invalid value is
         // dropped (null keeps the existing line) with a surfaced reason;
         // valid values for other requested fields are retained.
-        const src = (result.fields && typeof result.fields === 'object' && !Array.isArray(result.fields))
-            ? result.fields
-            : {};
+        // assertResponseShape above guarantees `fields` is a plain object.
+        const src = result.fields;
         const fields = {};
         const contractRejections = [];
         for (const key of requested) {
@@ -1995,6 +2045,7 @@ export async function runDossierFieldRefresh(name, uid, fieldKeys, options = {})
             assertVectFoxHistory(history);
         }
         return {
+            ...window.metadata(),
             currentContent, merged, fields, requestedFields: requested, skippedFields: skipped, dossierMode: true,
             ...(history ? { historyEvidence: history, historyRevision: rawContent } : {}),
             ...(contractRejections.length > 0 ? { contractRejections } : {}),

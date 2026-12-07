@@ -920,6 +920,38 @@ try {
             if (count > 0) warnOrphanedProfiles(names);
             return count;
         },
+        // Consolidated claims that a consolidation reply listed twice: same
+        // text, same sources. Read-only; pass an NPC name to check one.
+        repeatedClaims: (name) => {
+            const rows = evidenceApi.findRepeatedClaims(name);
+            if (!rows.length) { console.log('No repeated claims found.'); return rows; }
+            console.table(rows);
+            return rows;
+        },
+        // Guarded like clearAll: removeRepeatedClaims() previews,
+        // removeRepeatedClaims(true) or removeRepeatedClaims('Name', true) applies.
+        removeRepeatedClaims: (nameOrConfirm, confirmForName) => {
+            const name = typeof nameOrConfirm === 'string' ? nameOrConfirm : undefined;
+            const confirm = name === undefined ? nameOrConfirm : confirmForName;
+            const rows = evidenceApi.findRepeatedClaims(name);
+            if (!rows.length) { console.log('No repeated claims found.'); return 0; }
+            if (confirm !== true) {
+                const perNpc = {};
+                for (const row of rows) perNpc[row.npc] = (perNpc[row.npc] || 0) + 1;
+                console.table(rows);
+                console.warn(
+                    `[MWT] removeRepeatedClaims() would remove ${rows.length} repeated claim(s): ` +
+                    `${Object.entries(perNpc).map(([npc, n]) => `${npc} ${n}`).join(', ')}.\n` +
+                    'Each repeats an earlier claim word for word and cites the same sources, so no evidence is lost. ' +
+                    `Call MWT.evidence.removeRepeatedClaims(${name ? `${JSON.stringify(name)}, ` : ''}true) to confirm.`
+                );
+                return 0;
+            }
+            const result = evidenceApi.removeRepeatedClaims(name);
+            if (!result.ok) { console.error(`[MWT] Repeated claims were not removed: ${result.reason}`); return 0; }
+            console.log(`Removed ${result.removed} repeated claim(s) for ${result.npcs.join(', ')}. Regenerate their profiles to drop the double weighting.`);
+            return result.removed;
+        },
     };
 
     // ── Profile entry audit (NPC Profiles lorebook ↔ registry consistency) ──

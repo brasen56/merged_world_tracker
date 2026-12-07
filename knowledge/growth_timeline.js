@@ -149,32 +149,143 @@ export function buildProfileEvidenceView(file, settings = {}) {
     };
     allocateSamples(candidates, sample, options, sampleBudget);
     items.sort((a, b) => (a.position ?? Infinity) - (b.position ?? Infinity) || compareId(a, b));
-    return { orderUnknown, sampleBudget, items };
+    const view = { orderUnknown, sampleBudget, items };
+    return Number.isFinite(options.maxTokens) ? fitEvidenceView(view, options) : view;
+}
+
+/** Highest priority first; unknown positions never acquire invented phases. */
+function comparePriority(a, b) {
+    const rank = o => o.position == null ? 3 : o.tier === 'consolidated' ? (o.lastPhase === 'late' ? 0 : 1) : 2;
+    const span = o => (o.lastPosition ?? o.position) - o.position;
+    return rank(a) - rank(b) || (rank(a) < 2
+        ? b.sourceMessages - a.sourceMessages || span(b) - span(a)
+        : rank(a) === 2 ? b.position - a.position : 0) || compareId(a, b);
+}
+
+export function evidenceOmissionLine(view) {
+    const fit = view.fit;
+    if (!fit?.reduced) return '';
+    const { early, middle, late, unknown } = fit.omitted;
+    return `Showing ${fit.used} of ${fit.total} items. Omitted as lower priority: ${early} early, ${middle} middle, ${late} late, ${unknown} order unknown. `
+        + `Receipts reduced: ${fit.lean}; sample sets reduced: ${fit.samplesReduced}. A behavior missing from this list is not evidence that it stopped.`;
+}
+
+/** Whole-item reservations: if nothing fits a reserve, all of it returns to the pool.
+ * Item forms are costed once. Only the completed serialization is remeasured;
+ * a non-additive measure can force another degradation step, never silent cutting.
+ * `format` lets the draft budget its quote-free JSON rather than profile prose.
+ */
+function fitEvidenceView(view, options) {
+    const measure = options.measure || (text => Math.ceil(text.length / 4.5));
+    const format = options.format || formatProfileEvidence;
+    const max = Math.max(0, options.maxTokens);
+    const original = new Map(view.items.map(o => [o.id, o]));
+    const ranked = [...view.items].sort(comparePriority);
+    const costs = new Map();
+    const emptyCost = measure(format({ ...view, fit: undefined, items: [] }));
+    const cost = item => {
+        if (!costs.has(item)) costs.set(item, Math.max(0,
+            measure(format({ ...view, fit: undefined, items: [item] })) - emptyCost));
+        return costs.get(item);
+    };
+    const update = () => {
+        const kept = new Set(view.items.map(o => o.id));
+        const omitted = { early: 0, middle: 0, late: 0, unknown: 0 };
+        for (const item of original.values()) if (!kept.has(item.id)) omitted[item.phase || 'unknown']++;
+        const lean = view.items.filter(o => o.lean).length;
+        const samplesReduced = view.items.filter(o => (original.get(o.id).samples?.length || 0) > (o.samples?.length || 0)).length;
+        view.fit = { total: original.size, used: view.items.length, omitted, lean, samplesReduced,
+            reduced: kept.size < original.size || lean > 0 || samplesReduced > 0 };
+    };
+    update();
+    let estimate = measure(format(view));
+    if (estimate <= max) return view;
+    // Sample allocation already encoded its priority; remove sets in its reverse order.
+    const sampled = [...view.items].filter(o => o.samples?.length).sort((a, b) =>
+        Number(b.lastPhase === 'late') - Number(a.lastPhase === 'late')
+        || (b.lastPosition - b.position) - (a.lastPosition - a.position)
+        || b.sourceMessages - a.sourceMessages || compareId(a, b));
+    const replace = (item, next) => {
+        estimate += cost(next) - cost(item);
+        view.items[view.items.indexOf(item)] = next;
+        update();
+    };
+    const fits = () => {
+        if (estimate > max) return false;
+        estimate = measure(format(view));
+        return estimate <= max;
+    };
+    for (const item of sampled.reverse()) {
+        replace(item, { ...item, samples: [], omittedMessages: 0, omittedUndated: 0 });
+        if (fits()) return view;
+    }
+    for (const item of [...ranked].reverse()) {
+        if (item.canon) continue;
+        const live = view.items.find(o => o.id === item.id);
+        const lean = { ...live, lean: true, samples: [], omittedMessages: 0, omittedUndated: 0 };
+        if (cost(lean) === cost(live)) continue;
+        replace(live, lean);
+        if (fits()) return view;
+    }
+    // Canon is paid first, in full. Floors apply only to the remaining budget.
+    const canon = view.items.filter(o => o.canon);
+    const discretionary = Math.max(0, max - measure(format({ ...view, items: canon })));
+    const protectedIds = new Set(canon.map(o => o.id));
+    for (const phase of ['early', 'middle']) {
+        let reserve = discretionary * 0.15;
+        for (const item of ranked) {
+            const live = view.items.find(o => o.id === item.id);
+            if (!live || live.canon || live.phase !== phase || cost(live) > reserve) continue;
+            protectedIds.add(live.id);
+            reserve -= cost(live);
+        }
+    }
+    const drop = item => {
+        const live = view.items.find(o => o.id === item.id);
+        estimate -= cost(live);
+        view.items.splice(view.items.indexOf(live), 1);
+        update();
+    };
+    for (const item of [...ranked].reverse()) {
+        if (protectedIds.has(item.id)) continue;
+        if (view.items.length <= (options.minimumItems || 0)) break;
+        drop(item);
+        if (fits()) return view;
+    }
+    // Serialization overhead/non-additivity can exhaust even reserved shares.
+    for (const item of [...ranked].reverse()) {
+        if (item.canon || !view.items.some(o => o.id === item.id)) continue;
+        if (view.items.length <= (options.minimumItems || 0)) break;
+        drop(item);
+        if (fits()) return view;
+    }
+    // An impossible canon/fixed budget is refused by the caller's Part A guard.
+    return view;
 }
 
 const location = (position, phase) => position == null ? 'order unknown' : `${phase} ${Math.round(position * 10) / 10}`;
 
 /** Text for Generate/Psychoanalyze; no live message indices masquerading as chronology. */
 export function formatProfileEvidence(view) {
-    return [view.orderUnknown ? 'Evidence order unknown; do not infer chronology from list order.'
+    return [evidenceOmissionLine(view), view.orderUnknown ? 'Evidence order unknown; do not infer chronology from list order.'
         : 'Story positions are ranks, not dates. Equal positions are simultaneous for ordering purposes; display order breaks no ties.',
     ...view.items.map((o, index) => {
         const heading = `${index + 1}. [${o.category}]${o.canon ? ' [CANON]' : ''} [${o.tier}] ${o.claim}`;
-        if (o.tier !== 'consolidated') return `${heading}\n   Seen: ${location(o.position, o.phase)}\n   Quote: "${o.quote || ''}"`;
+        if (o.tier !== 'consolidated') return `${heading}\n   Seen: ${location(o.position, o.phase)}` + (o.lean ? '' : `\n   Quote: "${o.quote || ''}"`);
         const lines = [heading];
         if (o.orderUnknown) lines.push('   Seen: order unknown');
         else {
             const count = `${o.sourceMessages} source message${o.sourceMessages === 1 ? '' : 's'}`;
             lines.push(`   Seen: ${location(o.position, o.phase)} → ${location(o.lastPosition, o.lastPhase)} · ${count}: `
                 + `early ×${o.spread.early}, middle ×${o.spread.middle}, late ×${o.spread.late}`);
-            if (o.position !== o.lastPosition) {
+            if (!o.lean && o.position !== o.lastPosition) {
                 const latest = `${o.latestTied ? 'Latest position (representative quote)' : 'Latest'}: "${o.latestQuote}"`;
                 // The earliest receipt earns its tokens only when it shows a different phase.
                 if (o.phase === o.lastPhase) lines.push(`   ${latest}`);
                 else lines.push(`   ${o.earliestTied ? 'Earliest position (representative quote)' : 'Earliest'}: "${o.earliestQuote}"  ${latest}`);
             }
         }
-        for (const quote of o.sourceQuotes || []) lines.push(`   Source quote: "${quote}" (no relative order implied)`);
+        for (const quote of o.lean ? [] : o.sourceQuotes || []) lines.push(`   Source quote: "${quote}" (no relative order implied)`);
         if (o.samples.length) {
             lines.push('   Source claims (equal positions do not imply order):');
             const dated = o.samples.filter(s => s.position != null);
@@ -188,7 +299,7 @@ export function formatProfileEvidence(view) {
             lines.push(`   … ${o.omittedMessages + o.omittedUndated} source messages omitted …`);
         }
         return lines.join('\n');
-    })].join('\n');
+    })].filter(Boolean).join('\n');
 }
 
 /** Preserve the caller's numeric source IDs/snapshot while reordering display only. */

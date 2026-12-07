@@ -30,7 +30,10 @@ import { focusSettingsTarget } from '../core/settings_targets.js';
 import { isStorePausedForCurrentScope } from '../core/schema_status.js';
 import { storyPlannerSchema } from './schema.js';
 
-import { getSettings, saveSettings } from './settings.js';
+import {
+    getSettings, saveSettings,
+    RECENT_STORY_WINDOWS, CHRONICLE_ENTRY_OPTIONS, getRecentStoryWindow, getChronicleEntryCount,
+} from './settings.js';
 import {
     state, SECTIONS, ARC_STATUSES, INJECT_MODES, ENFORCEMENT_MODES,
     setPlanData, commitPlanPatch, getPlanData,
@@ -305,11 +308,11 @@ function candidateForEntityId(candidates, entityId) {
  * slice can hide a checked subject beyond row 30, making it appear selected
  * in the request while giving the user no checkbox with which to clear it.
  */
-function visibleJourneySubjectCandidates(candidates, savedEntityIds) {
+function visibleJourneySubjectCandidates(candidates, savedEntityIds, limit = MAX_JOURNEY_SUBJECT_CANDIDATES) {
     const visible = [];
     const seen = new Set();
     const add = candidate => {
-        if (!candidate || seen.has(candidate.entityId) || visible.length >= MAX_JOURNEY_SUBJECT_CANDIDATES) return;
+        if (!candidate || seen.has(candidate.entityId) || visible.length >= limit) return;
         seen.add(candidate.entityId);
         visible.push(candidate);
     };
@@ -919,8 +922,10 @@ export function openGenerateDialog() {
     const savedSubjectIds = new Set(preferences.subjectEntityIds || []);
     const subjectCandidates = visibleJourneySubjectCandidates(allSubjectCandidates, savedSubjectIds);
     const savedContextIds = new Set(context.entityIds || []);
+    // Public context sources are independent of the bounded Journey ownership
+    // table. Keep saved identities visible, but offer the entire registry.
     const selectedContextSources = context.mode === 'selected'
-        ? visibleJourneySubjectCandidates(allSubjectCandidates, [...savedContextIds, ...savedSubjectIds])
+        ? visibleJourneySubjectCandidates(allSubjectCandidates, [...savedContextIds, ...savedSubjectIds], Infinity)
         : [];
     const activeContextSources = new Map();
     const excludedContextSourceIds = new Set();
@@ -1294,6 +1299,8 @@ export function render() {
     const palette = getStoryPalette();
     const characterContext = getCharacterContextSelection();
     const characterCandidates = listSafeCharacterContextCandidates();
+    const recentWindow = getRecentStoryWindow(s);
+    const chronicleEntries = getChronicleEntryCount(s);
 
     return `
         <div class="ws-toolbar mwt-flex mwt-gap-4 mwt-mb-8" style="flex-wrap:wrap">
@@ -1348,6 +1355,18 @@ export function render() {
                     <p style="font-size:11px;color:var(--mwt-text-dim);margin:4px 0 0">Include recorded balances, debts, and carried/stored inventory in planner requests only. Stored possessions are not on hand. Uncheck if a stash spoils plans; save settings to apply.</p>
                 </div>
 
+                <label class="mwt-label" for="sp-recent-story-window">Recent Story Window</label>
+                <div>
+                    <select id="sp-recent-story-window" class="sp-enforcement">${RECENT_STORY_WINDOWS.map(option => `<option value="${option.key}" ${option.key === recentWindow.key ? 'selected' : ''}>${escapeHtml(`${option.label} — ${(option.chars / 1000).toFixed(0)}k characters, ${option.tokens} tokens`)}</option>`).join('')}</select>
+                    <p style="font-size:11px;color:var(--mwt-text-dim);margin:4px 0 0">How much recent chat the planner reads, counted after trackers are stripped. Standard fits a 32k-context local model; Extended adds about 7.5k tokens and Large about 15k, so raise it only when your model's context has room. Applies to plan generation and single-arc actions; save settings to apply.</p>
+                </div>
+
+                <label class="mwt-label" for="sp-chronicle-entries">Chronicle Entries</label>
+                <div>
+                    <select id="sp-chronicle-entries" class="sp-enforcement">${CHRONICLE_ENTRY_OPTIONS.map(count => `<option value="${count}" ${count === chronicleEntries ? 'selected' : ''}>${count === 1 ? 'Most recent only' : `${count} most recent`}</option>`).join('')}</select>
+                    <p style="font-size:11px;color:var(--mwt-text-dim);margin:4px 0 0">How many Chronicle entries the planner reads. Each extra entry reaches an earlier stretch of the story, open loops included. A regular entry costs about 600–1,300 tokens; a consolidated one can reach about 3,000. An older entry over 16,000 characters is left out whole. Save settings to apply.</p>
+                </div>
+
                 <div class="mwt-label">Story Palette</div>
                 <div>
                     <div class="mwt-flex mwt-gap-8" style="flex-wrap:wrap" role="group" aria-label="Story palette emphasis">
@@ -1383,7 +1402,7 @@ export function render() {
                 <label class="mwt-label" for="sp-custom-user-prompt">Custom User Prompt</label>
                 <div>
                     <textarea id="sp-custom-user-prompt" class="mwt-input" rows="4" placeholder="Leave blank for default prompt">${escapeHtml(s.customUserPrompt || '')}</textarea>
-                    <p style="font-size:11px;color:var(--mwt-text-dim);margin:4px 0 0">Overrides the user task prompt. Supports tokens: <code>{{chatHistory}}</code>, <code>{{worldState}}</code>, <code>{{lastChronicle}}</code>, <code>{{previousPlan}}</code>, <code>{{directionHint}}</code>, <code>{{storyPalette}}</code>, <code>{{safeCharacterContext}}</code>, <code>{{arcCount}}</code>. Each resolves to empty if that data isn't available. Leave blank for default.</p>
+                    <p style="font-size:11px;color:var(--mwt-text-dim);margin:4px 0 0">Overrides the user task prompt. Supports tokens: <code>{{chatHistory}}</code>, <code>{{worldState}}</code>, <code>{{lastChronicle}}</code> (the entries chosen in Chronicle Entries), <code>{{previousPlan}}</code>, <code>{{directionHint}}</code>, <code>{{storyPalette}}</code>, <code>{{safeCharacterContext}}</code>, <code>{{arcCount}}</code>. Each resolves to empty if that data isn't available. Leave blank for default.</p>
                 </div>
 
                 <label class="mwt-label" for="sp-auto-interval">Auto-Generate Interval</label>
@@ -2230,6 +2249,8 @@ export function wireEvents() {
             customSystemPrompt: state.modal.querySelector('#sp-custom-system-prompt')?.value || '',
             customUserPrompt: state.modal.querySelector('#sp-custom-user-prompt')?.value || '',
             includeLedger: state.modal.querySelector('#sp-include-ledger')?.checked !== false,
+            recentStoryWindow: getRecentStoryWindow({ recentStoryWindow: state.modal.querySelector('#sp-recent-story-window')?.value ?? getSettings().recentStoryWindow }).key,
+            chronicleEntries: getChronicleEntryCount({ chronicleEntries: state.modal.querySelector('#sp-chronicle-entries')?.value ?? getSettings().chronicleEntries }),
             injectionDepth: isNaN(depth) ? 4 : depth,
         });
         const nudgeTurnsRaw = state.modal.querySelector('#sp-nudge-turns')?.value;

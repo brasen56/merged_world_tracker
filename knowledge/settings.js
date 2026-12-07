@@ -6,6 +6,7 @@ import { createSettingsManager, syncSharedConnectionSettings, renderApiSettingsF
 
 import { SETTINGS_KEY, state, getNpcsContentEl, ktSetStatus } from './state.js';
 import { focusSettingsTarget, hasSettingsDraft } from '../core/settings_targets.js';
+import { knowledgeInputAllowance } from './input_budget.js';
 
 const { getSettings, saveSettings, hasValidSettings } = createSettingsManager({
     settingsKey: SETTINGS_KEY,
@@ -21,6 +22,7 @@ const { getSettings, saveSettings, hasValidSettings } = createSettingsManager({
         apiKey: '',
         modelName: '',
         maxTokens: 8000,
+        contextLimit: 0,
         temperature: 0.1,
         topP: 1.0,
         frequencyPenalty: 0,
@@ -76,6 +78,18 @@ const { getSettings, saveSettings, hasValidSettings } = createSettingsManager({
         // addition to the completion toast. Off by default (noisy in normal
         // roleplay). Completion toasts for actual results/errors always fire.
         growthDebugToasts: false,
+        // Automatic consolidation of the raw evidence backlog (opt-in). When
+        // ON, after any capture completes, each NPC with at least `threshold`
+        // raw observations that no consolidation pass has looked at yet gets
+        // a bounded pass over exactly those (lowest id first), so new evidence
+        // doesn't pile up while nobody is looking. Uncited observations a pass
+        // already saw stay raw and never count. Manages the raw tier ONLY —
+        // the consolidated and archived tiers keep growing unbounded, and
+        // profiles / dossier lines are never touched automatically. Backs off
+        // after failures and spends at most a few calls per capture; see
+        // auto_consolidation.js for the full contract.
+        growthAutoConsolidationEnabled: false,
+        growthAutoConsolidationThreshold: 100,
         // When ON, the AI-played cast is treated as trackable NPCs rather than
         // excluded as "player names". Lets non-scenario cards flow into the
         // registry so growth profiles and relationships apply to them. Only the
@@ -191,6 +205,13 @@ export function showKnowledgeSettings() {
             </div>
         </div>
         <div style="margin-top:12px">
+            <label for="kt-cfg-growth-consolidate-auto"><input type="checkbox" id="kt-cfg-growth-consolidate-auto" ${s.growthAutoConsolidationEnabled ? 'checked' : ''}> <span aria-hidden="true">🌿</span> Auto-consolidate raw evidence (backlog management)</label>
+            <div style="margin-top:6px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+                <label style="font-size:12px;color:var(--mwt-text-dim)" for="kt-cfg-growth-consolidate-threshold">When an NPC has <input type="number" id="kt-cfg-growth-consolidate-threshold" class="mwt-input" style="width:70px;display:inline-block" value="${s.growthAutoConsolidationThreshold || 100}" min="10" max="1000"> raw observations no consolidation pass has looked at yet</label>
+            </div>
+            <p style="font-size:11px;color:var(--mwt-text-dim);margin-top:4px">When ON, a consolidation pass runs automatically after any capture once enough new evidence has piled up for an NPC, covering only observations no earlier pass has seen (at most 150 per call, and at most 3 calls per capture across all NPCs). Observations a pass looked at but didn't use stay raw and don't count toward the threshold — press Consolidate yourself to give them another look. Claims you Expand are never rebuilt automatically. Failed passes back off, nothing is deleted, and profiles / dossier lines are never touched automatically. 100 is a good default for long-running chats.</p>
+        </div>
+        <div style="margin-top:12px">
             <label for="kt-cfg-track-mainchar"><input type="checkbox" id="kt-cfg-track-mainchar" ${s.trackMainCharAsNpc ? 'checked' : ''}> <span aria-hidden="true">🎭</span> Track AI characters ({{char}} + group members) as NPCs</label>
             <p style="font-size:11px;color:var(--mwt-text-dim);margin-top:4px">When ON, the AI-played cast is no longer excluded from scans — the character card ({{char}}), <em>and every member of a group chat</em>, flow into the NPC registry like any other character, so growth profiles and relationships apply to them too. Only {{user}} stays excluded. Useful for non-scenario cards where the character itself is the focus, and for group chats where you want relationships tracked between the cast.</p>
         </div>
@@ -210,6 +231,28 @@ export function showKnowledgeSettings() {
 
     focusSettingsTarget(el.querySelector('.kt-settings-form h3'));
     wireApiSettingsFields(el, apiFieldOpts);
+    // Keep this Knowledge-only control beside Max Tokens in both connection
+    // modes without adding a context setting to other modules' shared fields.
+    const maxTokensEl = el.querySelector('#kt-cfg-max-tokens');
+    maxTokensEl?.insertAdjacentHTML('afterend', `
+        <label class="mwt-label" for="kt-cfg-context-limit">Knowledge model context size (tokens)</label>
+        <input id="kt-cfg-context-limit" class="mwt-input" type="number" min="0" step="1"
+            value="${knowledgeInputAllowance(s).contextLimit}" aria-describedby="kt-cfg-context-help kt-cfg-input-allowance">
+        <p id="kt-cfg-context-help" style="grid-column:1/3;font-size:11px;color:var(--mwt-text-dim)">Total input plus output capacity configured for the backend Knowledge calls use. Includes the response reserve (Max Tokens) and a 10% safety margin. 0 disables input budgeting. This is independent of the main chat's context size.</p>
+        <p id="kt-cfg-input-allowance" style="grid-column:1/3;font-size:11px;color:var(--mwt-text-dim)" aria-live="polite"></p>`);
+    const updateInputAllowance = () => {
+        const budget = knowledgeInputAllowance({
+            contextLimit: el.querySelector('#kt-cfg-context-limit')?.value,
+            maxTokens: maxTokensEl?.value,
+        });
+        const hint = el.querySelector('#kt-cfg-input-allowance');
+        if (hint) hint.textContent = budget.contextLimit
+            ? `Estimated input allowance: ${budget.inputAllowance.toLocaleString('en-US')} tokens (context minus response reserve minus 10% margin).${budget.outputReserve + budget.margin > budget.contextLimit ? ' The response reserve and margin alone exceed the context size.' : ''}`
+            : 'Input guard disabled; input estimates are still recorded in diagnostics.';
+    };
+    el.querySelector('#kt-cfg-context-limit')?.addEventListener('input', updateInputAllowance);
+    maxTokensEl?.addEventListener('input', updateInputAllowance);
+    updateInputAllowance();
     el.querySelector('#kt-save-settings')?.addEventListener('click', () => {
         const apiValues = readApiSettingsValues(el, apiFieldOpts);
         // Cooldown 0 ("no cooldown") is a legitimate value (the input allows
@@ -229,6 +272,7 @@ export function showKnowledgeSettings() {
         const newStateScope = ['global', 'character', 'chat'].includes(stateScopeChosen) ? stateScopeChosen : 'character';
         const saved = saveSettings({
             ...apiValues,
+            contextLimit: knowledgeInputAllowance({ contextLimit: el.querySelector('#kt-cfg-context-limit')?.value }).contextLimit,
             scope: ['global', 'character', 'chat'].includes(chosenScope) ? chosenScope : 'global',
             autoTriggerEnabled: el.querySelector('#kt-cfg-auto-trigger')?.checked ?? false,
             autoTriggerEveryN: Number(el.querySelector('#kt-cfg-auto-every')?.value) || 5,
@@ -239,6 +283,10 @@ export function showKnowledgeSettings() {
             growthAutoCaptureEnabled: el.querySelector('#kt-cfg-growth-auto')?.checked ?? false,
             growthAutoCaptureEveryN: Number(el.querySelector('#kt-cfg-growth-every')?.value) || 15,
             growthDebugToasts: el.querySelector('#kt-cfg-growth-debug')?.checked ?? false,
+            growthAutoConsolidationEnabled: el.querySelector('#kt-cfg-growth-consolidate-auto')?.checked ?? false,
+            // Clamp to the input's bounds — a hand-edited value outside
+            // 10–1000 would silently arm (or disarm) the trigger.
+            growthAutoConsolidationThreshold: Math.min(1000, Math.max(10, Number(el.querySelector('#kt-cfg-growth-consolidate-threshold')?.value) || 100)),
             trackMainCharAsNpc: el.querySelector('#kt-cfg-track-mainchar')?.checked ?? false,
             relationshipAutoExtractEnabled: el.querySelector('#kt-cfg-rel-auto')?.checked ?? false,
             relationshipAutoExtractEveryN: Number(el.querySelector('#kt-cfg-rel-every')?.value) || 10,

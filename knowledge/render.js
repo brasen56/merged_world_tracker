@@ -1,3 +1,4 @@
+import { knowledgeWindowNotice } from './input_budget.js';
 /**
  * knowledge/render.js — All UI rendering and DOM event wiring for the
  * Knowledge tab (NPC lists, staging, state trackers, relationships,
@@ -18,10 +19,11 @@ import { captureScope, scopeStillCurrent } from '../core/scope.js';
 import { estimateTokens } from '../core/context.js';
 import { isModulePausedForCurrentScope } from '../core/schema_status.js';
 import { draftGrowthDossier, growthDossierEvidence, extractGrowthDossierLines } from './growth_dossier.js';
+import { growthFitNotice } from './growth_view_budget.js';
 import { appendGrowthApprovalToBook, readGrowthHistoryContainer } from './growth_history.js';
 import { growthEchoStatus } from './growth_lineage.js';
 import { beginStoreTransaction, withStoreLock } from './store.js';
-import { getEvidenceFile } from './evidence.js';
+import { getEvidenceFile, isClaimMergeEligible } from './evidence.js';
 import { GROWTH_DOSSIER_CEILINGS } from './growth_dossier_state.js';
 import {
     GROWTH_ITEM_TYPE, assertGrowthReviewCurrent, buildGrowthReviewContent,
@@ -459,7 +461,7 @@ export function renderNpcsSubTab() {
             // Enrich non-edited update proposals; edited ones keep their text.
             await Promise.all(added.filter(it => it.action === 'update' && !it.edited).map(it => enrichStagingItem(it)));
             added.forEach(item => addNotificationEntry(item));
-            setContractStatus(`Scan complete — ${added.length} proposal(s).`, scanContractRejections(newItems, added));
+            setContractStatus(`Scan complete — ${added.length} proposal(s).${knowledgeWindowNotice(result)}`, scanContractRejections(newItems, added));
             notify('Knowledge Tracker', `Scan found ${added.length} proposal(s).`, added.length ? 'info' : 'success');
         } catch (err) {
             // Coordinator cancellation (TODO §1): an intentional stop (chat
@@ -555,7 +557,7 @@ function renderDetailForItem(item) {
     if (!item) return '<div class="kt-detail-empty">Select a proposal.</div>';
     const editorContent = item.mergedContent || item.proposedContent || '';
     const growth = item.type === GROWTH_ITEM_TYPE;
-    const evidence = growth ? growthDossierEvidence(getEvidenceFile(item.name, false), { includeArchived: true }) : [];
+    const evidence = growth ? growthDossierEvidence(getEvidenceFile(item.name, false), { includeArchived: true, includeHistory: true }) : [];
     const reviewHtml = growth ? `<div class="kt-growth-review kt-detail-section">
         <div class="kt-detail-label">Growth sentence changes</div>
         <p>The change list describes the model draft. Reviewer edits are authoritative; only Personality and Voice are written.</p>
@@ -619,6 +621,7 @@ function renderDetailForItem(item) {
         <h4 class="kt-detail-name">${escapeHtml(item.name)}</h4>
         ${item.historyEvidence ? `<details class="kt-detail-section"><summary>VectFox supporting history — ${escapeHtml(historySummary(item.historyEvidence))}</summary><pre class="kt-detail-current">${escapeHtml(JSON.stringify({ events: item.historyEvidence.events, sources: item.historyEvidence.sourceChecks, coverage: item.historyEvidence.coverage }, null, 2))}</pre></details>` : ''}
         ${item.vectfoxLedgerDeferred?.length ? `<details class="kt-detail-section"><summary>Deferred VectFox acquisitions (${item.vectfoxLedgerDeferred.length})</summary><pre class="kt-detail-current">${escapeHtml(JSON.stringify(item.vectfoxLedgerDeferred, null, 2))}</pre></details>` : ''}
+        ${item.inputFitNotice ? `<p class="kt-input-fit">${escapeHtml(item.inputFitNotice)}</p>` : ''}
         ${item.staleWarning ? `<div class="kt-detail-section" role="status">${escapeHtml(item.staleWarning)}</div>` : ''}
         ${item.contractRejections?.length ? `<div class="kt-detail-section kt-contract-rejections"><div class="kt-detail-label">Rejected model values (not applied or re-verified)</div><ul>${item.contractRejections.map(r => `<li>${escapeHtml(r.field)}: ${escapeHtml(r.reason)}</li>`).join('')}</ul></div>` : ''}
         ${item.existingContent ? `<div class="kt-detail-section"><div class="kt-detail-label">Current</div><pre class="kt-detail-current">${escapeHtml(item.existingContent)}</pre></div>` : ''}
@@ -640,12 +643,17 @@ function wireStagingEvents(el) {
             await openGrowthProfileModal(item.name, btn);
             if (!scopeStillCurrent(scope).ok) return;
             const modal = document.getElementById('kt-growth-modal');
-            const archived = getEvidenceFile(item.name, false)?.archivedRaw?.find(o => o.id === btn.dataset.evidenceId);
+            const { walkConsolidated } = await import('./evidence.js');
+            if (!scopeStillCurrent(scope).ok) return;
+            const file = getEvidenceFile(item.name, false);
+            const archived = [...(file?.archivedRaw || []), ...walkConsolidated(file?.consolidated)]
+                .find(o => o.id === btn.dataset.evidenceId);
             if (modal && archived && ![...modal.querySelectorAll('[data-obs-id]')].some(node => node.dataset.obsId === archived.id)) {
                 const audit = document.createElement('div');
                 audit.className = 'kt-growth-obs';
                 audit.dataset.obsId = archived.id;
-                audit.textContent = `Archived raw evidence — ${archived.id}: ${archived.claim}${archived.quote ? ` — “${archived.quote}”` : ''}`;
+                const label = file?.archivedRaw?.includes(archived) ? 'Archived raw evidence' : 'Original merged claim';
+                audit.textContent = `${label} — ${archived.id}: ${archived.claim}${archived.quote ? ` — “${archived.quote}”` : ''}`;
                 modal.querySelector('.kt-growth-content')?.append(audit);
             }
             const observation = [...(document.getElementById('kt-growth-modal')?.querySelectorAll('[data-obs-id]') || [])]
@@ -786,15 +794,17 @@ function wireStagingEvents(el) {
             const entry = item.supersededContent[idx];
             if (!entry) return;
             const currentContent = item.mergedContent || item.proposedContent || '';
+            const currentNotice = item.inputFitNotice;
             // Swap: old restored content becomes the active proposal; the
             // current proposal is pushed into the superseded stack at the
             // same position so the user can flip back if they change their mind.
             item.mergedContent = entry.content;
             item.proposedContent = entry.content;
+            item.inputFitNotice = entry.inputFitNotice;
             item.edited = true;
             const newSuperseded = [...item.supersededContent];
             newSuperseded.splice(idx, 1);
-            if (currentContent) newSuperseded.push({ content: currentContent, timestamp: Date.now() });
+            if (currentContent) newSuperseded.push({ content: currentContent, inputFitNotice: currentNotice, timestamp: Date.now() });
             item.supersededContent = newSuperseded;
             renderNpcsSubTab();
             ktSetStatus('Previous proposal restored.', 'success');
@@ -883,7 +893,7 @@ function wireNpcListEvents(el, _type) {
                 setControlBusy(btn, true); btn.textContent = '⏳…';
                 const result = await runNpcUpdate(name, reg.uid);
                 const hasChanges = Object.values(result.fields).some(v => v !== null) || result.newKnowledge.length > 0;
-                if (!hasChanges) { setContractStatus(`No new info for "${name}".`, result.contractRejections, 'info'); return; }
+                if (!hasChanges) { setContractStatus(`No new info for "${name}".${knowledgeWindowNotice(result)}`, result.contractRejections, 'info'); return; }
                 // runNpcUpdate already computed the major/dossier merge (result.merged)
                 // and flagged result.dossierMode. Minor entries need their own merge.
                 const useDossier = result.dossierMode === true;
@@ -891,6 +901,7 @@ function wireNpcListEvents(el, _type) {
                     ? buildUpdatedMinorContent(result.currentContent, result.fields || {})
                     : result.merged;
                 state.stagingItems.push({
+                    inputFitNotice: knowledgeWindowNotice(result),
                     id: `npc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, type: npcType, action: 'update', name, data: {},
                     proposedContent: mergedContent, existingContent: result.currentContent,
                     mergedContent, keywords: reg.keywords || [name], uid: reg.uid,
@@ -903,7 +914,7 @@ function wireNpcListEvents(el, _type) {
                 state.activeSubTab = 'staging';
                 addNotificationEntry(stagedItem);
                 renderNpcsSubTab();
-                setContractStatus(`Update for "${name}" staged.`, result.contractRejections);
+                setContractStatus(`Update for "${name}" staged.${knowledgeWindowNotice(result)}`, result.contractRejections);
             } catch (err) {
                 // Coordinator cancellation (TODO §1): quiet discard — the
                 // finally restores the button, no failure status.
@@ -918,8 +929,8 @@ function wireNpcListEvents(el, _type) {
     });
 
     // ── Enrich (Dossier) handler ──
-    // Fills in ALL missing dossier fields for a major NPC by drawing on full
-    // chat history + the existing entry content. This is the primary way to
+    // Fills in ALL missing dossier fields for a major NPC by drawing on the provided
+    // recent messages + the existing entry content. This is the primary way to
     // upgrade a compact-format entry to a full dossier.
     el.querySelectorAll('.kt-npc-enrich').forEach(btn => {
         btn.addEventListener('click', async () => {
@@ -930,6 +941,7 @@ function wireNpcListEvents(el, _type) {
                 setControlBusy(btn, true); btn.textContent = '⏳…';
                 const result = await runNpcEnrich(name, reg.uid);
                 state.stagingItems.push({
+                    inputFitNotice: knowledgeWindowNotice(result),
                     id: `enrich-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                     type: 'major', action: 'update', name, data: {},
                     proposedContent: result.merged,
@@ -947,7 +959,7 @@ function wireNpcListEvents(el, _type) {
                 state.activeSubTab = 'staging';
                 addNotificationEntry(stagedItem);
                 renderNpcsSubTab();
-                setContractStatus(`Dossier enrichment for "${name}" staged for review.`, result.contractRejections);
+                setContractStatus(`Dossier enrichment for "${name}" staged for review.${knowledgeWindowNotice(result)}`, result.contractRejections);
             } catch (err) {
                 // Coordinator cancellation (TODO §1): quiet discard — the
                 // finally restores the button, no failure status.
@@ -1197,8 +1209,9 @@ function wireStateTrackerEvents(el) {
             try {
                 setControlBusy(btn, true); btn.textContent = '⏳…';
                 const result = await runStateUpdate(name, info.uid);
-                if (result.unchanged) { bumpStateTrackerTimestamp(name); renderNpcsSubTab(); ktSetStatus(`No change for "${name}".`, 'info'); return; }
+                if (result.unchanged) { bumpStateTrackerTimestamp(name); renderNpcsSubTab(); ktSetStatus(`No change for "${name}".${knowledgeWindowNotice(result)}`, 'info'); return; }
                 const stagingItem = {
+                    inputFitNotice: knowledgeWindowNotice(result),
                     id: `state-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, type: 'state', action: 'update', name, data: {},
                     proposedContent: result.merged, existingContent: result.currentContent,
                     mergedContent: result.merged, keywords: [name], uid: info.uid,
@@ -1211,6 +1224,8 @@ function wireStateTrackerEvents(el) {
                         // Preserve the user's manual edits; only refresh metadata.
                         stagingItem.id = existing.id;
                         stagingItem.edited = true;
+                        stagingItem.inputFitNotice = existing.inputFitNotice;
+                        stagingItem.supersededContent = existing.supersededContent;
                         stagingItem.mergedContent = existing.mergedContent;
                         stagingItem.proposedContent = existing.mergedContent || existing.proposedContent;
                         stagingItem.existingContent = existing.existingContent ?? stagingItem.existingContent;
@@ -1221,7 +1236,7 @@ function wireStateTrackerEvents(el) {
                         const outgoingContent = existing.mergedContent || existing.proposedContent;
                         stagingItem.id = existing.id;
                         stagingItem.supersededContent = outgoingContent
-                            ? [...priorSuperseded, { content: outgoingContent, timestamp: Date.now() }]
+                            ? [...priorSuperseded, { content: outgoingContent, inputFitNotice: existing.inputFitNotice, timestamp: Date.now() }]
                             : priorSuperseded;
                     }
                     state.stagingItems[existingIdx] = stagingItem;
@@ -1231,7 +1246,7 @@ function wireStateTrackerEvents(el) {
                 state.activeSubTab = 'staging';
                 addNotificationEntry(stagingItem);
                 renderNpcsSubTab();
-                ktSetStatus(`State update for "${name}" staged.`, 'success');
+                ktSetStatus(`State update for "${name}" staged.${knowledgeWindowNotice(result)}`, 'success');
             } catch (err) {
                 // Coordinator cancellation (TODO §1): quiet discard — the
                 // finally restores the button, no failure status.
@@ -1407,6 +1422,10 @@ async function openGrowthProfileModal(name, triggerBtn) {
         const modal = document.createElement('div');
         modal.id = 'kt-growth-modal';
         modal.className = 'mwt-modal kt-growth-modal';
+        // Which NPC this modal is showing — refreshOpenGrowthModal reads it to
+        // decide whether outside work (the auto-consolidation driver) changed
+        // the evidence THIS modal is displaying.
+        modal.dataset.npc = name;
         modal.style.display = 'flex';
         modal.innerHTML = `
             <div class="mwt-modal-backdrop"></div>
@@ -1482,7 +1501,7 @@ async function refreshGrowthModalContent(modal, name, triggerBtn, flashMsg) {
 
     const contentEl = modal.querySelector('.kt-growth-content');
     if (contentEl) {
-        contentEl.innerHTML = renderGrowthProfileContent(name, observations, preservedProfile, '', false, null, null, overrides);
+        replaceGrowthContent(contentEl, renderGrowthProfileContent(name, observations, preservedProfile, '', false, null, null, overrides));
         wireGrowthProfileEvents(modal, name, preservedProfile, triggerBtn);
     }
     if (flashMsg) {
@@ -1494,6 +1513,59 @@ async function refreshGrowthModalContent(modal, name, triggerBtn, flashMsg) {
 }
 
 /**
+ * Refresh the open Growth Profile modal after OUTSIDE work (the
+ * auto-consolidation driver) changed its NPC's evidence. No-op unless the
+ * modal is open AND currently showing this NPC.
+ *
+ * Unlike the refreshes that follow the user's own button clicks, this one
+ * arrives unprompted, so it only rebuilds the content area when nothing in it
+ * would be lost ({@link growthContentSafeToRerender}). Otherwise it updates
+ * the counts line alone and says the list below is out of date — rebuilding
+ * would hand an in-flight action's busy button back as clickable, hide the
+ * Catch Up progress, or wipe a copy-only Psychoanalyze portrait that is saved
+ * nowhere else.
+ *
+ * @param {string} name — the NPC whose evidence changed
+ * @param {string} [flashMsg] — optional status-bar message
+ * @returns {Promise<boolean>} true when the content area was rebuilt
+ */
+export async function refreshOpenGrowthModal(name, flashMsg) {
+    const modal = document.getElementById('kt-growth-modal');
+    if (!modal || modal.dataset.npc !== name) return false;
+    if (growthContentSafeToRerender(modal)) {
+        await refreshGrowthModalContent(modal, name, null, flashMsg);
+        return true;
+    }
+    const { getEvidenceSummary } = await import('./evidence.js');
+    const statusTextEl = modal.querySelector('.kt-growth-status-text');
+    const editorEl = modal.querySelector('#kt-growth-profile-text');
+    if (statusTextEl) statusTextEl.textContent = renderGrowthStatusText(getEvidenceSummary(name), editorEl?.value || null);
+    const lead = flashMsg ? `${flashMsg} ` : 'This NPC\'s evidence changed. ';
+    setStatus(modal, `${lead}The evidence list below is out of date — reopen this window to see it.`, 'info', 0);
+    return false;
+}
+
+/**
+ * Whether the Growth modal's content area can be rebuilt without losing
+ * anything: no action in flight (every action button marks itself busy via
+ * setControlBusy), no Psychoanalyze portrait on screen, and focus not inside
+ * it (an inline edit in progress, or a keyboard user's place).
+ *
+ * @param {HTMLElement} modal
+ * @returns {boolean}
+ */
+function growthContentSafeToRerender(modal) {
+    const content = modal.querySelector('.kt-growth-content');
+    if (!content) return false;
+    if (content.querySelector('[aria-busy="true"]')) return false;
+    if (content.querySelector('#kt-growth-psychoanalyze-text')) return false;
+    if (content.querySelector('#kt-growth-merge-review')) return false;
+    const active = document.activeElement;
+    if (active && active !== document.body && content.contains(active)) return false;
+    return true;
+}
+
+/**
  * Render the growth profile results: evidence observations + profile prose.
  *
  * Slice 2: the profile section now includes a "Save to Lorebook" button that
@@ -1501,6 +1573,31 @@ async function refreshGrowthModalContent(modal, name, triggerBtn, flashMsg) {
  * lorebook, and the evidence section is editable (claim text, delete, promote
  * to canon) so the user can correct the model before saving.
  */
+/**
+ * Rebuild the Growth content area, carrying an open merge review across.
+ * The review's choices live in its own DOM nodes and listeners, so the same
+ * panel is re-inserted rather than re-rendered; approval rechecks every group
+ * against the evidence as it is then, so a panel that outlived an evidence
+ * change cannot apply a stale group.
+ */
+function replaceGrowthContent(contentEl, html) {
+    const review = contentEl.querySelector('#kt-growth-merge-review');
+    review?.remove();
+    contentEl.innerHTML = html;
+    if (review) contentEl.querySelector('.kt-growth-evidence')?.before(review);
+}
+
+function hasMergeEligiblePair(name) {
+    const counts = new Map();
+    for (const claim of getEvidenceFile(name, false)?.consolidated || []) {
+        if (!isClaimMergeEligible(claim)) continue;
+        const count = (counts.get(claim.category) || 0) + 1;
+        if (count >= 2) return true;
+        counts.set(claim.category, count);
+    }
+    return false;
+}
+
 function renderGrowthProfileContent(name, observations, profile, canon, truncated = false, existingProfile = null, captureStats = null, overrides = []) {
     const obsByCategory = { trait: [], value: [], speech: [] };
     for (const o of observations) {
@@ -1532,6 +1629,7 @@ function renderGrowthProfileContent(name, observations, profile, canon, truncate
                     </div>` : `<div class="kt-growth-obs-tools">
                         <button class="mwt-btn kt-growth-con-del-btn" data-action="con-delete" data-id="${escapeHtml(o.id || '')}" title="Delete this consolidated claim" aria-label="Delete consolidated claim">🗑</button>
                         <button class="mwt-btn kt-growth-con-expand-btn" data-action="con-expand" data-id="${escapeHtml(o.id || '')}" title="Undo consolidation — restore source observations to raw"><span aria-hidden="true">↩</span> Expand</button>
+                        ${o.merged ? `<button class="mwt-btn kt-growth-con-unmerge-btn" data-id="${escapeHtml(o.id || '')}" title="Restore the original claims one merge level back">Unmerge</button>` : ''}
                     </div>`}
                 </div>
             `).join('')}
@@ -1554,6 +1652,7 @@ function renderGrowthProfileContent(name, observations, profile, canon, truncate
                 <button class="mwt-btn mwt-btn-primary" id="kt-growth-capture" title="Extract new behavioral evidence (observations + verbatim quotes) from recent messages and append it to the evidence store. One API call."><span aria-hidden="true">🔍</span> Capture Evidence</button>
                 <button class="mwt-btn mwt-btn-primary" id="kt-growth-regenerate" title="Synthesize the profile from existing evidence (no re-capture). One API call. Disabled if no evidence on file." ${observations.length === 0 ? 'disabled' : ''}><span aria-hidden="true">📝</span> Generate Profile</button>
                 <button class="mwt-btn" id="kt-growth-consolidate" title="Distill raw observations into consolidated claims. Consumed raw entries are archived. Disabled if fewer than 2 non-canon raw observations." ${nonCanonRawCount < 2 ? 'disabled' : ''}><span aria-hidden="true">🔗</span> Consolidate</button>
+                <button class="mwt-btn" id="kt-growth-merge" title="Propose duplicate-claim groups for approval. Edited claims are excluded." ${hasMergeEligiblePair(name) ? '' : 'disabled'}>Merge similar claims</button>
                 <button class="mwt-btn" id="kt-growth-backfill" title="Expand ILS summary messages back to their originals and capture evidence from the restored text (one-time/bounded)."><span aria-hidden="true">📦</span> Backfill</button>
                 <button class="mwt-btn" id="kt-growth-catchup" title="Continuously read ALL history (summarized + live) until evidence is caught up to the current chat. Fires a notification when done."><span aria-hidden="true">🚀</span> Catch Up</button>
                 <button class="mwt-btn" id="kt-growth-targeted" title="Preview bounded VectFox scenes, then capture from verified originals only. Does not advance Catch Up.">Targeted Capture</button>
@@ -1629,6 +1728,10 @@ export function renderGrowthApprovalHistory(read, entityId) {
 }
 
 function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
+    const syncMergeButton = () => {
+        const button = modal.querySelector('#kt-growth-merge');
+        if (button) button.disabled = state.consolidationInFlight.has(name) || !hasMergeEligiblePair(name);
+    };
     // Every profile/evidence rerender wires again; keep history local to this
     // modal and discard late reads after navigation or another render.
     const historyScope = captureScope();
@@ -1664,7 +1767,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             state.activeItemId = item.id;
             state.activeSubTab = 'staging';
             renderNpcsSubTab();
-            setStatus(modal, 'Dossier lines staged. Close this window to review, then Accept & Write or Dismiss. Nothing written yet.', 'success', 0);
+            setStatus(modal, ['Dossier lines staged. Close this window to review, then Accept & Write or Dismiss. Nothing written yet.', growthFitNotice(draft.inputFit)].filter(Boolean).join(' '), 'success', 0);
         } catch (err) {
             if (scopeStillCurrent(scope).ok && modal.isConnected) setStatus(modal, `Draft failed: ${err.message}`, 'error', 0);
         } finally {
@@ -1764,7 +1867,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             flash('Generating psychoanalytic portrait…', 'info');
 
             const { runPsychoanalyzeProfile, looksTruncated } = await import('./growth.js');
-            const { portrait } = await runPsychoanalyzeProfile(name);
+            const { portrait, inputFit } = await runPsychoanalyzeProfile(name);
 
             // Prepend a self-documenting header so a saved profile (copied to
             // notepad) records when it was generated and how much evidence it
@@ -1800,7 +1903,8 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
                 }
             });
 
-            flash('Psychoanalytic portrait generated.', 'success');
+            const fitNotice = growthFitNotice(inputFit);
+            setStatus(modal, ['Psychoanalytic portrait generated.', fitNotice].filter(Boolean).join(' '), 'success', fitNotice ? 0 : 3000);
             // Scroll to the new section — plain jump under reduced motion
             // (a11y plan §4.5: gate JS-driven movement, not the scroll
             // itself, so the section still becomes visible).
@@ -1822,9 +1926,17 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
     modal.querySelectorAll('.kt-growth-obs-claim[contenteditable]').forEach(el => {
         const obsId = el.closest('.kt-growth-obs')?.dataset.obsId;
         if (!obsId) return;
+        let savedText = el.textContent;
         el.addEventListener('blur', async () => {
-            const { updateRawObservation } = await import('./evidence.js');
-            updateRawObservation(name, obsId, { claim: el.textContent.trim() });
+            const { updateRawObservation, updateConsolidated } = await import('./evidence.js');
+            const update = el.closest('.kt-growth-obs')?.dataset.tier === 'consolidated' ? updateConsolidated : updateRawObservation;
+            if (!update(name, obsId, { claim: el.textContent.trim() })) {
+                el.textContent = savedText;
+                flash('Evidence edit could not be saved.', 'error');
+            } else {
+                savedText = el.textContent;
+                syncMergeButton();
+            }
         });
     });
 
@@ -1867,6 +1979,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             const deleted = deleteRawObservation(name, obsId);
             if (deleted) {
                 obsEl.remove();
+                syncMergeButton();
                 flash('Observation deleted from evidence.');
             }
         });
@@ -1882,6 +1995,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             const deleted = deleteConsolidated(name, conId);
             if (deleted) {
                 btn.closest('.kt-growth-obs')?.remove();
+                syncMergeButton();
                 flash('Consolidated claim deleted.');
             }
         });
@@ -1897,9 +2011,68 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             const expanded = expandConsolidated(name, conId);
             if (expanded) {
                 btn.closest('.kt-growth-obs')?.remove();
+                syncMergeButton();
                 flash('Consolidated claim expanded — source observations restored to raw.');
             }
         });
+    });
+
+    modal.querySelectorAll('.kt-growth-con-unmerge-btn').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const edited = getEvidenceFile(name, false)?.consolidated?.find(c => c.id === btn.dataset.id)?.editedAt != null;
+            if (edited && !confirm('Unmerge this claim? You edited its text by hand; that edit will be discarded and the original claims return with their own wording.')) return;
+            const { unmergeConsolidated } = await import('./evidence.js');
+            if (unmergeConsolidated(name, btn.dataset.id)) {
+                await refreshGrowthModalContent(modal, name, triggerBtn, 'Original claims restored.');
+            } else flash('Unmerge could not be saved; the claim was left unchanged.', 'error');
+        });
+    });
+
+    modal.querySelector('#kt-growth-merge')?.addEventListener('click', async () => {
+        const btn = modal.querySelector('#kt-growth-merge');
+        try {
+            setControlBusy(btn, true);
+            const { proposeClaimMerges, approveClaimMerges, mergeReviewNotes } = await import('./growth_merge.js');
+            const review = await proposeClaimMerges(name, { onProgress: ({ category, batch }) => {
+                btn.textContent = `Reviewing ${category}, batch ${batch}…`;
+            } });
+            modal.querySelector('#kt-growth-merge-review')?.remove();
+            const notes = mergeReviewNotes(review);
+            if (!review.groups.length) {
+                flash(['No admissible merge groups found.', ...notes].join(' '), 'info');
+                return;
+            }
+            const panel = document.createElement('section');
+            panel.id = 'kt-growth-merge-review';
+            panel.setAttribute('aria-label', 'Review proposed claim merges');
+            panel.innerHTML = `<h3>Review proposed merges</h3><p>Nothing has been changed. Accept or reject each group, then apply accepted groups.</p>`
+                + notes.map(note => `<p>${escapeHtml(note)}</p>`).join('')
+                + review.groups.map((group, i) => `<fieldset data-merge-group="${i}"><legend>Group ${i + 1} · ${group.sourceMessages} distinct source messages${group.unknownSources ? `; ${group.unknownSources} unknown source observations` : ''}</legend>`
+                    + group.originals.map((original, j) => `<p>${escapeHtml(original.claim)}<br><small>${escapeHtml(group.spans[j])}</small></p>`).join('')
+                    + `<p><strong>Replacement:</strong> ${escapeHtml(group.claim)}</p><p>Confidence: ${escapeHtml(group.confidence)}</p>`
+                    + `<label for="kt-merge-accept-${i}"><input id="kt-merge-accept-${i}" type="radio" name="kt-merge-${i}" value="accept"> Accept</label> `
+                    + `<label for="kt-merge-reject-${i}"><input id="kt-merge-reject-${i}" type="radio" name="kt-merge-${i}" value="reject" checked> Reject</label></fieldset>`).join('')
+                + '<button class="mwt-btn" data-merge-apply>Apply accepted groups</button> <button class="mwt-btn" data-merge-cancel>Cancel review</button>';
+            modal.querySelector('.kt-growth-evidence').before(panel);
+            panel.querySelector('[data-merge-cancel]').addEventListener('click', () => panel.remove());
+            panel.querySelector('[data-merge-apply]').addEventListener('click', async () => {
+                try {
+                    const accepted = review.groups.filter((_, i) => panel.querySelector(`[name="kt-merge-${i}"]:checked`)?.value === 'accept');
+                    const result = approveClaimMerges(review, accepted);
+                    if (!result.ok) throw new Error(result.reason || 'Evidence could not be saved.');
+                    const skipped = accepted.length - result.createdCount;
+                    panel.remove();
+                    await refreshGrowthModalContent(modal, name, triggerBtn,
+                        `Merged ${result.mergedCount} claims into ${result.createdCount}.` + (skipped ? ` ${skipped} changed or invalid groups skipped.` : ''));
+                } catch (err) { flash(err.message, 'error'); }
+            });
+        } catch (err) {
+            flash(`Merge proposal failed: ${err.message}`, 'error');
+        } finally {
+            setControlBusy(btn, false);
+            btn.textContent = 'Merge similar claims';
+            syncMergeButton();
+        }
     });
 
     // ── Capture Evidence ──
@@ -1923,6 +2096,13 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
                 addedText = `No new observations found${captureStats.skipped > 0 ? ` (${captureStats.skipped} duplicate${captureStats.skipped !== 1 ? 's' : ''} already captured)` : ''}.`;
             }
             await refreshGrowthModalContent(modal, name, triggerBtn, addedText);
+            // Auto-consolidation (opt-in): a capture just grew the raw pool —
+            // give the backlog driver its chance. Fire-and-forget; it gates
+            // and serializes itself, toasts its own outcomes, and refreshes
+            // this modal via refreshOpenGrowthModal if a pass ran for this NPC.
+            import('./auto_consolidation.js')
+                .then(({ maybeRunAutoConsolidation }) => maybeRunAutoConsolidation('capture'))
+                .catch(() => { /* the driver reports its own failures */ });
         } catch (err) {
             flash(`Capture failed: ${err.message}`, 'error');
         } finally {
@@ -1937,7 +2117,12 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             setControlBusy(btn, true); btn.textContent = '⏳ Consolidating…';
             flash('Consolidating evidence…', 'info');
             const { runConsolidation } = await import('./growth.js');
-            const { consolidatedCount, archivedCount, totalConsolidated } = await runConsolidation(name);
+            const { consolidatedCount, archivedCount, totalConsolidated, batchesApplied, totalBatches, repeatsFolded } = await runConsolidation(name, {
+                onProgress: ({ applied, total }) => {
+                    btn.textContent = `⏳ Consolidating ${Math.min(applied + 1, total)} of ${total}…`;
+                    flash(`${applied} of ${total} batches applied…`, 'info');
+                },
+            });
 
             // Re-render the modal in place so the consolidated state appears
             // without closing/reopening (which would lose any unsaved profile
@@ -1947,9 +2132,12 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             // rather than replacing it, so a bare "consolidated into N claims"
             // would read as if the claims from earlier passes were gone.
             const totalNote = totalConsolidated > consolidatedCount ? ` (${totalConsolidated} total)` : '';
-            const msg = `+${consolidatedCount} consolidated claim${consolidatedCount !== 1 ? 's' : ''}${totalNote}; ${archivedCount} raw observation${archivedCount !== 1 ? 's' : ''} archived.`;
+            const msg = `+${consolidatedCount} consolidated claim${consolidatedCount !== 1 ? 's' : ''}${totalNote}; ${archivedCount} raw observation${archivedCount !== 1 ? 's' : ''} archived.`
+                + (totalBatches > 1 ? ` ${batchesApplied} of ${totalBatches} batches applied. Observations in different batches cannot be grouped together.` : '')
+                + (repeatsFolded > 0 ? ` The model repeated ${repeatsFolded} claim${repeatsFolded !== 1 ? 's' : ''} in its reply; each was kept once.` : '');
             await refreshGrowthModalContent(modal, name, triggerBtn, msg);
         } catch (err) {
+            if (err.batchesApplied > 0) await refreshGrowthModalContent(modal, name, triggerBtn, err.message);
             flash(`Consolidation failed: ${err.message}`, 'error');
             setControlBusy(btn, false); btn.innerHTML = '<span aria-hidden="true">🔗</span> Consolidate';
         }
@@ -1965,7 +2153,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             setControlBusy(btn, true); btn.textContent = '⏳ Generating…';
             flash('Generating profile from existing evidence…', 'info');
             const { regenerateProfile, looksTruncated } = await import('./growth.js');
-            const { observations, profile: newProfile } = await regenerateProfile(name);
+            const { observations, profile: newProfile, inputFit } = await regenerateProfile(name);
             const truncated = looksTruncated(newProfile);
             const { getUserOverrides } = await import('./evidence.js');
             const overrides = getUserOverrides(name);
@@ -1981,10 +2169,11 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             // Re-render the content with the new profile + evidence
             const contentEl = modal.querySelector('.kt-growth-content');
             if (contentEl) {
-                contentEl.innerHTML = renderGrowthProfileContent(name, observations, newProfile, '', truncated, null, null, overrides);
+                replaceGrowthContent(contentEl, renderGrowthProfileContent(name, observations, newProfile, '', truncated, null, null, overrides));
                 wireGrowthProfileEvents(modal, name, newProfile, triggerBtn);
             }
-            flash('Profile generated from existing evidence.', 'success');
+            const fitNotice = growthFitNotice(inputFit);
+            setStatus(modal, ['Profile generated from existing evidence.', fitNotice].filter(Boolean).join(' '), 'success', fitNotice ? 0 : 3000);
         } catch (err) {
             flash(`Generation failed: ${err.message}`, 'error');
             setControlBusy(btn, false); btn.innerHTML = '<span aria-hidden="true">📝</span> Generate Profile';
@@ -2010,6 +2199,11 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
                 ? `Backfill complete: expanded ${result.expandedSummaries} summary(ies), +${result.added} observation(s).`
                 : `Backfill: no new observations (${result.expandedSummaries} summary(ies) expanded, ${result.skipped} duplicate(s)).`;
             await refreshGrowthModalContent(modal, name, triggerBtn, msg);
+            // Auto-consolidation (opt-in): backfill grew the raw pool — see
+            // the Capture handler above for the fire-and-forget contract.
+            import('./auto_consolidation.js')
+                .then(({ maybeRunAutoConsolidation }) => maybeRunAutoConsolidation('backfill'))
+                .catch(() => { /* the driver reports its own failures */ });
         } catch (err) {
             flash(`Backfill failed: ${err.message}`, 'error');
             setControlBusy(btn, false); btn.innerHTML = '<span aria-hidden="true">📦</span> Backfill';
@@ -2159,6 +2353,14 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
             } else {
                 notify('Knowledge Tracker', `Catch-up finished for ${name}: +${result.added} observation(s).`, result.added > 0 ? 'success' : 'info');
             }
+            // Auto-consolidation (opt-in): catch-up can add a large batch of
+            // raw evidence — see the Capture handler for the contract. Fired
+            // even on a no-op catch-up: the check is cheap and it's what
+            // drains a pre-existing backlog on the first capture after the
+            // feature is enabled.
+            import('./auto_consolidation.js')
+                .then(({ maybeRunAutoConsolidation }) => maybeRunAutoConsolidation('catch-up'))
+                .catch(() => { /* the driver reports its own failures */ });
         } catch (err) {
             flash(`Catch-up failed: ${err.message}`, 'error');
             notify('Knowledge Tracker', `Catch-up failed for ${name}: ${err.message}`, 'error');
@@ -2211,7 +2413,7 @@ function wireGrowthProfileEvents(modal, name, profile, triggerBtn) {
                     quote: el.querySelector('.kt-growth-obs-quote')?.textContent?.replace(/^"|"$/g, '') || '',
                     canon: !!el.querySelector('.kt-growth-obs-canon'),
                 }));
-                contentEl.innerHTML = renderGrowthProfileContent(name, observations, editorText, '', false, null, null, overrides);
+                replaceGrowthContent(contentEl, renderGrowthProfileContent(name, observations, editorText, '', false, null, null, overrides));
                 wireGrowthProfileEvents(modal, name, editorText, triggerBtn);
             }
         }
@@ -2676,11 +2878,12 @@ function wireDossierFieldRefreshModal(modal, name, reg, rows, cleanup) {
             if (!hasChanges) {
                 const verified = acceptedRefreshFields(result.requestedFields, result.contractRejections);
                 try { if (verified.length) recordDossierFieldRefresh(name, verified); } catch { /* bookkeeping */ }
-                setContractStatus(`No new info for the selected fields of "${name}" — ${verified.length ? `${verified.length} field(s) marked re-verified` : 'no fields marked re-verified'}.${scanLimitNote}`, result.contractRejections, 'info');
+                setContractStatus(`No new info for the selected fields of "${name}" — ${verified.length ? `${verified.length} field(s) marked re-verified` : 'no fields marked re-verified'}.${scanLimitNote}${knowledgeWindowNotice(result)}`, result.contractRejections, 'info');
                 cleanup();
                 return;
             }
             state.stagingItems.push({
+                inputFitNotice: knowledgeWindowNotice(result),
                 id: `dossier-fields-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                 type: 'major', action: 'update', name, data: {},
                 proposedContent: result.merged,
@@ -2700,9 +2903,9 @@ function wireDossierFieldRefreshModal(modal, name, reg, rows, cleanup) {
             addNotificationEntry(stagedItem);
             renderNpcsSubTab();
             if (result.skippedFields.length > 0) {
-                setContractStatus(`Field refresh for "${name}" staged (${result.skippedFields.length} field(s) skipped as locked).${scanLimitNote}`, result.contractRejections, 'info');
+                setContractStatus(`Field refresh for "${name}" staged (${result.skippedFields.length} field(s) skipped as locked).${scanLimitNote}${knowledgeWindowNotice(result)}`, result.contractRejections, 'info');
             } else {
-                setContractStatus(`Field refresh for "${name}" staged for review.${scanLimitNote}`, result.contractRejections);
+                setContractStatus(`Field refresh for "${name}" staged for review.${scanLimitNote}${knowledgeWindowNotice(result)}`, result.contractRejections);
             }
             cleanup();
         } catch (err) {

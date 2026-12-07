@@ -195,7 +195,11 @@ export function setChatMeta(key, patch) {
     _meta[key] = { ..._meta[key], ...patch, lastUpdated: Date.now() };
 }
 
-export function getRecentMessages({
+export function getRecentMessages(options = {}) {
+    return getRecentMessageLines(options).join('\n');
+}
+
+export function getRecentMessageLines({
     maxMessages = 50,
     maxChars = 500000,
     filterSystem = false,
@@ -204,6 +208,7 @@ export function getRecentMessages({
     preserveOffScreen = true,
     excludeLast = 0,
     stableHistory = false,
+    preserveSlots = false,
 } = {}) {
     const end = stableHistory ? getStableHistoryEnd(_chat) : Math.max(0, _chat.length - excludeLast);
     let slice = _chat.slice(Math.max(0, end - maxMessages), end);
@@ -217,13 +222,16 @@ export function getRecentMessages({
         const name = msg?.name || (msg?.is_user ? 'User' : 'Assistant');
         let text = String(msg?.mes || '').trim();
         if (strip) text = stripNonNarrative(text, { preserveOffScreen, stripAffordances });
-        if (!text) continue;
+        if (!text) {
+            if (preserveSlots) lines.push('');
+            continue;
+        }
         const line = `${name}: ${text}`;
         if (total + line.length > maxChars) break;
         lines.push(line);
         total += line.length + 1;
     }
-    return lines.reverse().join('\n');
+    return lines.reverse();
 }
 
 /** Mirror core/context.js's configurable stable-history cutoff for modules that

@@ -2,7 +2,7 @@
 import { validateFieldValue } from './field_contract.js';
 import { GROWTH_DOSSIER_CEILINGS, GROWTH_DOSSIER_DEFAULT_LIMITS } from './growth_dossier_state.js';
 import { getGrowthDossierSettings, getRegistryEntry } from './registry.js';
-import { getEvidenceFile } from './evidence.js';
+import { getEvidenceFile, walkConsolidated } from './evidence.js';
 import { ktFetchFromApi, loadEntryContent, loadProfileContent } from './lorebook.js';
 import { getActiveGrowthApproval, readGrowthHistoryContainer } from './growth_history.js';
 import { getLorebookName } from './scope.js';
@@ -11,7 +11,8 @@ import { GROWTH_DOSSIER_PROMPT } from './prompts.js';
 import { captureScope, scopeStillCurrent } from '../core/scope.js';
 import { isModulePausedForCurrentScope } from '../core/schema_status.js';
 import { splitGrowthSentences, growthEchoStatus } from './growth_lineage.js';
-import { buildProfileEvidenceView } from './growth_timeline.js';
+import { buildProfileEvidenceView, evidenceOmissionLine } from './growth_timeline.js';
+import { fitGrowthEvidenceRequest } from './growth_view_budget.js';
 export { splitGrowthSentences } from './growth_lineage.js';
 
 const FIELDS = ['personality', 'voice'];
@@ -31,9 +32,9 @@ export function extractGrowthDossierLines(content) {
 }
 
 /** Whitelist evidence properties: receipts, quotes, source payloads never travel. */
-export function growthDossierEvidence(file, { includeArchived = false } = {}) {
+export function growthDossierEvidence(file, { includeArchived = false, includeHistory = false } = {}) {
     return [
-        ...(file?.consolidated || []).map(o => ({ id: o.id, category: o.category,
+        ...(includeHistory ? [...walkConsolidated(file?.consolidated)] : file?.consolidated || []).map(o => ({ id: o.id, category: o.category,
             claim: o.claim, firstSeen: o.firstSeen ?? null, canon: false, tier: 'consolidated' })),
         ...(file?.raw || []).map(o => ({ id: o.id, category: o.category,
             claim: o.claim, ts: o.ts ?? null, canon: !!o.canon, tier: 'raw' })),
@@ -49,9 +50,13 @@ export function growthDossierEvidence(file, { includeArchived = false } = {}) {
  * empty sample fields are dropped to keep the draft input small.
  */
 export function growthDossierPromptEvidence(file) {
-    return buildProfileEvidenceView(file).items.map(item => {
+    return projectPromptEvidence(buildProfileEvidenceView(file));
+}
+
+function projectPromptEvidence(view) {
+    return view.items.map(item => {
         const { quote: _quote, earliestQuote: _earliest, latestQuote: _latest, sourceQuotes: _sources,
-            orderUnknown: _unknown, earliestTied: _earliestTied, latestTied: _latestTied, ...safe } = item;
+            orderUnknown: _unknown, earliestTied: _earliestTied, latestTied: _latestTied, lean: _lean, ...safe } = item;
         if (!safe.samples?.length) delete safe.samples;
         if (!safe.omittedMessages) delete safe.omittedMessages;
         if (!safe.omittedUndated) delete safe.omittedUndated;
@@ -211,8 +216,14 @@ export async function draftGrowthDossier(name, { profile: generatedProfile } = {
     const evidence = growthDossierEvidence(file);
     const canonLock = content.match(/^Canon Lock:[ \t]*(.*)$/m)?.[1] || '';
     const input = { name: key, profile, current, currentSentences: Object.fromEntries(FIELDS.map(field => [field, splitGrowthSentences(current[field])])),
-        canonLock, evidence: growthDossierPromptEvidence(file), limits: settings.limits };
-    const output = await ktFetchFromApi(GROWTH_DOSSIER_PROMPT, JSON.stringify(input), { retries: 1 });
+        canonLock, limits: settings.limits };
+    const format = view => JSON.stringify({ evidence: projectPromptEvidence(view),
+        ...(evidenceOmissionLine(view) ? { evidenceOmissions: evidenceOmissionLine(view) } : {}) });
+    const buildContent = view => JSON.stringify({ ...input, evidence: view ? projectPromptEvidence(view) : [],
+        ...(view && evidenceOmissionLine(view) ? { evidenceOmissions: evidenceOmissionLine(view) } : {}) });
+    const { view, content: userContent } = await fitGrowthEvidenceRequest(file, GROWTH_DOSSIER_PROMPT, buildContent, { format });
+    assertCurrent();
+    const output = await ktFetchFromApi(GROWTH_DOSSIER_PROMPT, userContent, { retries: 1 });
     assertCurrent();
     const parsed = parseGrowthDossierProposal(output);
     if (!parsed.ok) throw new Error(parsed.reason);
@@ -226,5 +237,5 @@ export async function draftGrowthDossier(name, { profile: generatedProfile } = {
         }
         change.echoStatus = growthEchoStatus(change, evidence, lineage);
     }
-    return { ...result, lineage, name: key, entityId, uid, original: content, current, limits: settings.limits };
+    return { ...result, lineage, name: key, entityId, uid, original: content, current, limits: settings.limits, inputFit: view.fit };
 }

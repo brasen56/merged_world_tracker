@@ -46,13 +46,18 @@ import {
 import { scopeStillCurrent } from '../core/scope.js';
 import { getOrCreateReceiptIdentity, getReceiptIdentity } from '../core/message_identity.js';
 import { verifyGrowthObservations } from './growth_sources.js';
-import { buildProfileEvidenceView, formatProfileEvidence, formatConsolidationEvidence } from './growth_timeline.js';
+import { formatProfileEvidence, formatConsolidationEvidence } from './growth_timeline.js';
+import { fitGrowthEvidenceRequest } from './growth_view_budget.js';
+import { fitGrowthWindow, dropGrowthOptionalContext } from './growth_batch_budget.js';
+import { getSettings } from './settings.js';
+import { obsSeq } from './evidence.js';
 // Part 6 (§7.4) pause guard for the Growth profiler's direct entry points.
 // Direct import (not the barrel) so the REAL pause singleton is read even under
 // the test barrel→stub alias — the same rule knowledge/index.js applies to its
 // own pause imports.
 import { isModulePausedForCurrentScope } from '../core/schema_status.js';
 import { hasValidSettings } from './settings.js';
+import { state } from './state.js';
 import { getRegistry, getProfileUid, setProfileUid } from './registry.js';
 import { loadEntryContent, loadProfileContent, writeProfileToLorebook, ktFetchFromApi } from './lorebook.js';
 import { flushBook } from './store.js';
@@ -65,7 +70,8 @@ import {
     getCaptureWatermark, getCaptureCursor, setCaptureWatermark,
     getBackfillWatermark, setBackfillWatermark,
 } from './evidence.js';
-import { GROWTH_EVIDENCE_PROMPT, GROWTH_PROFILE_PROMPT, GROWTH_PSYCHOANALYZE_PROMPT, GROWTH_CONSOLIDATION_PROMPT } from './prompts.js';
+import { GROWTH_EVIDENCE_PROMPT, GROWTH_PROFILE_PROMPT, GROWTH_PSYCHOANALYZE_PROMPT, GROWTH_CONSOLIDATION_PROMPT, GROWTH_EVIDENCE_RESPONSE } from './prompts.js';
+import { assertResponseShape } from './response_shape.js';
 import { expandIlsSummaries, isIlsSummary, normalizeSendDate } from './ils_compat.js';
 
 /** Growth is a leaf: capture may read facts and canon, never identity prose. */
@@ -162,7 +168,7 @@ export function getIndexedMessages(count = EVIDENCE_MESSAGE_WINDOW) {
     return getIndexedMessageWindow(count)?.text ?? null;
 }
 
-function getIndexedMessageWindow(count = EVIDENCE_MESSAGE_WINDOW) {
+function getIndexedMessageWindow(count = EVIDENCE_MESSAGE_WINDOW, variants = true) {
     const chat = getChat();
     if (!chat || !chat.length) return null;
 
@@ -196,14 +202,21 @@ function getIndexedMessageWindow(count = EVIDENCE_MESSAGE_WINDOW) {
         const ts = normalizeSendDate(chat[i]?.send_date);
         if (ts >= cursor.ts) cursor = { ts, index: i };
     }
-    if (cursor.index >= 0) cursor.identity = getOrCreateReceiptIdentity(chat[cursor.index]);
+    if (variants && getSettings().contextLimit <= 0 && cursor.index >= 0) {
+        cursor.identity = getOrCreateReceiptIdentity(chat[cursor.index]);
+    }
     const sources = [];
     for (let i = startIdx; i < end; i++) {
         if (chat[i]?.mes && !chat[i].is_system && !isIlsSummary(chat[i])) {
             sources.push({ msg: structuredClone(chat[i]), promptIndex: i, liveIndex: i });
         }
     }
-    return { text: lines.join('\n'), cursor, sources, liveSources: true };
+    const result = { text: lines.join('\n'), cursor, sources, liveSources: true,
+        count: end - startIdx, boundary: chat[cursor.index] };
+    if (variants && getSettings().contextLimit > 0) {
+        result.windows = Array.from({ length: result.count }, (_, i) => getIndexedMessageWindow(i + 1, false));
+    }
+    return result;
 }
 
 // ─── Canon extraction ────────────────────────────────────────────────────────
@@ -240,6 +253,35 @@ export function extractCanonFromEntry(content) {
 // ─── Evidence capture ────────────────────────────────────────────────────────
 
 /**
+ * Parse an evidence-capture reply and refuse a wrongly shaped one.
+ *
+ * Every capture path advances a cursor once it accepts a reply (continuous
+ * capture's capture cursor, backfill's lastBackfillTs, the bootstrap's seed),
+ * and `appendRawObservations` advances it even when nothing is added — right
+ * for a real "no observations", but a reply under invented keys
+ * ({"behavioral_traits": [...]}) used to read as exactly that, so its messages
+ * were skipped for good, and Catch Up could walk a whole history that way.
+ * Throwing here, before any append, keeps the cursor where it was: the same
+ * messages are read again by the next capture. No retry of its own — Catch Up
+ * deliberately owns retries (adaptive halving), and a capture failure is
+ * already reported (toast / Catch Up error list).
+ *
+ * @param {string} cleaned — normalised model output
+ * @param {string} op — diagnostics op name for the rejection event
+ * @returns {object} the parsed reply, guaranteed to carry an `observations` array
+ */
+function parseEvidenceReply(cleaned, op) {
+    const result = parseJsonLenient(cleaned);
+    try {
+        assertResponseShape(result, GROWTH_EVIDENCE_RESPONSE, { op });
+    } catch (err) {
+        const requirement = err.message.includes('observations') ? '' : '; an observations array is required';
+        throw new Error(`Wrong reply shape — ${err.message}${requirement}; nothing was captured and these messages will be read again next time`);
+    }
+    return result;
+}
+
+/**
  * Run the evidence-capture API call: extract distilled behavioral
  * observations (with verbatim quotes) from recent messages about a target NPC.
  *
@@ -251,7 +293,7 @@ export async function captureEvidence(name, uid, captureWindow = getIndexedMessa
     if (!hasValidSettings()) throw new Error('No API connection configured.');
     const scopeBefore = captureScope();
 
-    const messages = captureWindow?.text;
+    let messages = captureWindow?.text;
     if (!messages) throw new Error('No recent messages to analyze.');
 
     // Load factual/canon context only, stripping identity prose structurally.
@@ -269,23 +311,41 @@ export async function captureEvidence(name, uid, captureWindow = getIndexedMessa
 
     // Targeted callers cap auxiliary context too, not just original-message text.
     if (options.contextLimit != null) existingContext = existingContext.slice(0, options.contextLimit);
-    const worldState = String(getWorldStateFactual() || '').slice(0, options.contextLimit ?? Infinity);
-    const chronicle = String(getLatestChronicleEntry() || '').slice(0, options.contextLimit ?? Infinity);
+    const context = {
+        worldState: String(getWorldStateFactual() || '').slice(0, options.contextLimit ?? Infinity),
+        chronicle: String(getLatestChronicleEntry() || '').slice(0, options.contextLimit ?? Infinity),
+    };
 
-    const userContent = [
+    const buildContent = text => [
         `<target_npc>${name}</target_npc>`,
         '',
         existingContext ? `<existing_context>\n${existingContext}\n</existing_context>` : '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
-        chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
+        context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '',
         '',
         '<messages>',
-        messages,
+        text,
         '</messages>',
         '',
         '='.repeat(60),
-        `Extract behavioral observations about ${name}. Output only JSON.`,
+        `Extract behavioral observations about ${name}. ${GROWTH_EVIDENCE_RESPONSE.reminder}`,
     ].filter(Boolean).join('\n');
+
+    if (captureWindow.windows) {
+        const windows = captureWindow.windows;
+        const count = await fitGrowthWindow(GROWTH_EVIDENCE_PROMPT, captureWindow.count,
+            n => buildContent(windows[n - 1]?.text || ''),
+            { dropContext: () => dropGrowthOptionalContext(context),
+                minimumCount: windows.findIndex(window => window?.text) + 1 });
+        Object.assign(captureWindow, windows[count - 1]);
+        messages = captureWindow.text;
+        if (captureWindow.boundary) {
+            captureWindow.cursor.identity = getOrCreateReceiptIdentity(captureWindow.boundary);
+            const boundarySource = captureWindow.sources.find(source => source.liveIndex === captureWindow.cursor.index);
+            if (boundarySource) boundarySource.msg.extra = structuredClone(captureWindow.boundary.extra);
+        }
+    }
+    const userContent = buildContent(messages);
 
     const raw = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries: options.retries ?? 1, signal: options.signal });
     if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during capture — result discarded.');
@@ -298,10 +358,9 @@ export async function captureEvidence(name, uid, captureWindow = getIndexedMessa
         }
     }
     const cleaned = normaliseOutput(raw);
-    const result = parseJsonLenient(cleaned);
+    const result = parseEvidenceReply(cleaned, 'growth_capture');
 
-    const observations = Array.isArray(result.observations) ? result.observations : [];
-    if (!Array.isArray(result?.observations)) throw new Error('Invalid evidence response: observations array required.');
+    const observations = result.observations;
     const sources = captureWindow.sources || (getChat() || []).map((msg, i) => ({ msg, promptIndex: i, liveIndex: i }));
 
     // Validate in two stages. First, drop truly unanchored items (no claim or no
@@ -339,7 +398,7 @@ export async function captureEvidence(name, uid, captureWindow = getIndexedMessa
  * @param {string} canon — extracted canon facts from the existing entry
  * @returns {Promise<string>} profile prose
  */
-export async function generateProfile(name, observations, canon) {
+export async function generateProfile(name, observations, canon, onFit = () => {}) {
     if (!hasValidSettings()) throw new Error('No API connection configured.');
     if (!observations || observations.length === 0) {
         throw new Error('No evidence observations to synthesize a profile from.');
@@ -349,14 +408,11 @@ export async function generateProfile(name, observations, canon) {
     // observation includes its category, distilled claim, and the verbatim
     // quote receipt. Canon-flagged observations (user-promoted, authoritative)
     // are marked so the generator knows they outrank inference.
-    const evidenceText = formatProfileEvidence(buildProfileEvidenceView(getEvidenceFile(name, false)
-        || { raw: observations }));
-
-    const userContent = [
+    const buildContent = view => [
         `<target_npc>${name}</target_npc>`,
         '',
         '<evidence>',
-        evidenceText,
+        view ? formatProfileEvidence(view) : '',
         '</evidence>',
         '',
         canon ? `<canon>\n${canon}\n</canon>` : '',
@@ -365,7 +421,10 @@ export async function generateProfile(name, observations, canon) {
         `Write the character profile for ${name}.`,
     ].filter(Boolean).join('\n');
 
+    const { view, content: userContent } = await fitGrowthEvidenceRequest(
+        getEvidenceFile(name, false) || { raw: observations }, GROWTH_PROFILE_PROMPT, buildContent, { requireEvidence: true });
     const raw = await ktFetchFromApi(GROWTH_PROFILE_PROMPT, userContent, { retries: 1 });
+    onFit(view.fit);
     return normaliseOutput(raw);
 }
 
@@ -390,21 +449,18 @@ export async function generateProfile(name, observations, canon) {
  * @param {string} [worldContext] — optional world state + chronicle context
  * @returns {Promise<string>} psychoanalyze portrait prose
  */
-export async function generatePsychoanalyzeProfile(name, observations, curatedEntry, worldContext = '') {
+export async function generatePsychoanalyzeProfile(name, observations, curatedEntry, worldContext = '', onFit = () => {}) {
     if (!hasValidSettings()) throw new Error('No API connection configured.');
     if (!observations || observations.length === 0) {
         throw new Error('No evidence observations to synthesize a psychoanalyze profile from.');
     }
 
     // Format the evidence as a readable list (same format as generateProfile).
-    const evidenceText = formatProfileEvidence(buildProfileEvidenceView(getEvidenceFile(name, false)
-        || { raw: observations }));
-
-    const userContent = [
+    const buildContent = view => [
         `<target_npc>${name}</target_npc>`,
         '',
         '<evidence>',
-        evidenceText,
+        view ? formatProfileEvidence(view) : '',
         '</evidence>',
         '',
         curatedEntry ? `<curated_entry>\n${curatedEntry}\n</curated_entry>` : '',
@@ -414,7 +470,20 @@ export async function generatePsychoanalyzeProfile(name, observations, curatedEn
         `Write the psychoanalytic portrait for ${name}.`,
     ].filter(Boolean).join('\n');
 
+    const dropContext = () => {
+        for (const tag of ['chronicle', 'world_state']) {
+            const pattern = new RegExp(`<${tag}>[\\s\\S]*?</${tag}>\\s*`);
+            if (pattern.test(worldContext)) {
+                worldContext = worldContext.replace(pattern, '');
+                return tag === 'world_state' ? 'world state' : tag;
+            }
+        }
+        return null;
+    };
+    const { view, content: userContent } = await fitGrowthEvidenceRequest(
+        getEvidenceFile(name, false) || { raw: observations }, GROWTH_PSYCHOANALYZE_PROMPT, buildContent, { dropContext, requireEvidence: true });
     const raw = await ktFetchFromApi(GROWTH_PSYCHOANALYZE_PROMPT, userContent, { retries: 1 });
+    onFit(view.fit);
     return normaliseOutput(raw);
 }
 
@@ -467,9 +536,10 @@ export async function runPsychoanalyzeProfile(name) {
     ].filter(Boolean).join('\n');
 
     // Step 4: generate the psychoanalytic portrait
-    const portrait = await generatePsychoanalyzeProfile(name, observations, curatedEntry || '', worldContext);
+    let inputFit;
+    const portrait = await generatePsychoanalyzeProfile(name, observations, curatedEntry || '', worldContext, fit => { inputFit = fit; });
 
-    return { observations, portrait, curatedEntry: curatedEntry || '' };
+    return { observations, portrait, curatedEntry: curatedEntry || '', inputFit };
 }
 
 // ─── Profile persistence ─────────────────────────────────────────────────────
@@ -596,7 +666,8 @@ export async function runGrowthProfile(name) {
     // fresh capture. This means re-running growth on an NPC with existing
     // evidence incorporates older observations too. Consolidated entries
     // (Slice 3) are read first when present.
-    const profile = await generateProfile(name, allEvidence, canon);
+    let inputFit;
+    const profile = await generateProfile(name, allEvidence, canon, fit => { inputFit = fit; });
 
     // If user overrides exist, append them to the generated profile so hand-
     // edits survive regeneration. (Slice 3)
@@ -609,7 +680,7 @@ export async function runGrowthProfile(name) {
         }
     }
 
-    return { observations: allEvidence, profile: finalProfile, canon, captureStats };
+    return { observations: allEvidence, profile: finalProfile, canon, captureStats, inputFit };
 }
 
 // ─── Capture-only orchestrator ───────────────────────────────────────────────
@@ -728,16 +799,40 @@ export async function runCaptureOnly(name) {
  * The leaf invariant is preserved: consolidated claims are evidence-derived.
  *
  * @param {string} name — NPC name
- * @returns {Promise<Array<{category:string, claim:string, sources:number[], confidence?:string}>>}
+ * @param {{limit?:number, unseenOnly?:boolean, trigger?:string}} [opts] — the
+ *   automatic backlog driver's selection: `unseenOnly` presents only the
+ *   observations no earlier pass has seen (lowest id first) and `limit` caps
+ *   the batch; manual passes pass neither and present the whole pool. See
+ *   getRawForConsolidation. `trigger` drives the coordinator's classification
+ *   — automatic passes pass 'auto' so they run as background work and yield
+ *   to user generations.
+ * @returns {Promise<{consolidated:Array<{category:string, claim:string, sources:number[], confidence?:string}>, sourceIds:string[]}>}
  */
-export async function consolidateEvidence(name) {
+function consolidationContent(name, rawForCon) {
+    const rawText = formatConsolidationEvidence(getEvidenceFile(name, false), rawForCon);
+    return [
+        `<target_npc>${name}</target_npc>`, '', '<raw_observations>', rawText,
+        '</raw_observations>', '', '='.repeat(60),
+        `Consolidate the raw observations for ${name}. Output only JSON.`,
+    ].join('\n');
+}
+
+async function fitConsolidationBatch(name, pool) {
+    const numbered = pool.map((o, i) => ({ ...o, numericId: i + 1 }));
+    const count = await fitGrowthWindow(GROWTH_CONSOLIDATION_PROMPT, numbered.length,
+        n => consolidationContent(name, numbered.slice(0, n)));
+    return numbered.slice(0, count);
+}
+
+export async function consolidateEvidence(name, { limit, unseenOnly = false, trigger, batch } = {}) {
     if (!hasValidSettings()) throw new Error('No API connection configured.');
 
-    const rawForCon = getRawForConsolidation(name);
+    let rawForCon = batch || getRawForConsolidation(name, { limit, unseenOnly });
     if (rawForCon.length === 0) {
         throw new Error(`No raw observations to consolidate for "${name}". (Canon-flagged observations are excluded from consolidation.)`);
     }
 
+    if (!batch) rawForCon = await fitConsolidationBatch(name, rawForCon);
     // Capture the ordered id list NOW, before the API round-trip. The user can
     // delete an observation or toggle canon during the call, shifting every
     // position after it. Threading this snapshot into applyConsolidation lets
@@ -746,25 +841,22 @@ export async function consolidateEvidence(name) {
     const sourceIds = rawForCon.map(o => o.id);
 
     // Format raw observations with their numeric IDs for the consolidator.
-    const rawText = formatConsolidationEvidence(getEvidenceFile(name, false), rawForCon);
+    const userContent = consolidationContent(name, rawForCon);
 
-    const userContent = [
-        `<target_npc>${name}</target_npc>`,
-        '',
-        '<raw_observations>',
-        rawText,
-        '</raw_observations>',
-        '',
-        '='.repeat(60),
-        `Consolidate the raw observations for ${name}. Output only JSON.`,
-    ].join('\n');
-
-    const rawResponse = await ktFetchFromApi(GROWTH_CONSOLIDATION_PROMPT, userContent, { retries: 1 });
+    const rawResponse = await ktFetchFromApi(GROWTH_CONSOLIDATION_PROMPT, userContent, { retries: 1, trigger: trigger ?? null });
     const cleaned = normaliseOutput(rawResponse);
     const result = parseJsonLenient(cleaned);
 
-    const consolidated = Array.isArray(result.consolidated) ? result.consolidated : [];
-    return { consolidated, sourceIds };
+    // A reply without a `consolidated` list is a malformed answer, not "the
+    // model found nothing": throw rather than return an empty pass. An empty
+    // pass still advances the auto-consolidation watermark (the model saw the
+    // batch), so treating a malformed reply as one would mark a whole batch
+    // as seen that no model actually evaluated. Throwing keeps the watermark
+    // where it was, so the batch is retried.
+    if (!Array.isArray(result?.consolidated)) {
+        throw new Error('The consolidation reply had no "consolidated" list — nothing was applied.');
+    }
+    return { consolidated: result.consolidated, sourceIds };
 }
 
 /**
@@ -776,23 +868,83 @@ export async function consolidateEvidence(name) {
  * Repeatable: each pass distills only the raw observations captured since the
  * last one and APPENDS its claims, so earlier eras of the character survive.
  *
+ * Per-NPC overlap guard: manual clicks and the automatic backlog driver
+ * (auto_consolidation.js) both end up here, and two concurrent passes over
+ * one evidence file would race the staged map. The manual button disables
+ * itself while running; this guard covers every other combination.
+ *
  * @param {string} name — NPC name
+ * @param {{limit?:number, unseenOnly?:boolean, trigger?:string}} [opts] —
+ *   threaded to {@link consolidateEvidence}; see there.
  * @returns {Promise<{consolidatedCount:number, archivedCount:number, totalConsolidated:number, consolidated:Array}>}
  *   `consolidatedCount` counts the claims added by this pass; `totalConsolidated`
  *   is the size of the tier afterwards.
+ * @throws {Error} when a pass is already in flight for this NPC
  */
-export async function runConsolidation(name) {
+export async function runConsolidation(name, opts = {}) {
     refuseIfGrowthPaused();
-    const scopeBefore = captureScope();
-    const registry = getRegistry();
-    const info = registry[name];
-    if (!info) throw new Error(`"${name}" is not in the NPC registry.`);
+    if (state.consolidationInFlight.has(name)) {
+        // "or queued": an automatic pass holds the guard from the moment it is
+        // submitted, and background calls wait while the user is generating.
+        throw new Error(`A consolidation pass for "${name}" is already running or queued — try again once it finishes.`);
+    }
+    state.consolidationInFlight.add(name);
+    try {
+        const scopeBefore = captureScope();
+        const registry = getRegistry();
+        const info = registry[name];
+        if (!info) throw new Error(`"${name}" is not in the NPC registry.`);
 
-    const { consolidated, sourceIds } = await consolidateEvidence(name);
-    if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during consolidation — result discarded.');
-    const stats = applyConsolidation(name, consolidated, sourceIds);
-
-    return { ...stats, consolidated };
+        if (!hasValidSettings()) throw new Error('No API connection configured.');
+        let pool = getRawForConsolidation(name, { limit: opts.limit, unseenOnly: opts.unseenOnly === true });
+        if (!pool.length) throw new Error(`No raw observations to consolidate for "${name}". (Canon-flagged observations are excluded from consolidation.)`);
+        const manualBatches = getSettings().contextLimit > 0 && opts.trigger !== 'auto' && !opts.unseenOnly;
+        if (manualBatches) pool.sort((a, b) => obsSeq(a.id) - obsSeq(b.id) || a.id.localeCompare(b.id));
+        // Snapshot the pool once: uncited stayers must not be presented twice,
+        // and arrivals during the run belong to the next pass.
+        const batches = [];
+        let fittingError;
+        while (pool.length) {
+            let batch;
+            try {
+                batch = await fitConsolidationBatch(name, pool);
+            } catch (err) {
+                if (isCancellation(err) || !err._isInputBudgetError) throw err;
+                fittingError = err;
+                break;
+            }
+            batches.push(batch);
+            pool = pool.slice(batch.length);
+            if (!manualBatches) break;
+        }
+        const totals = { consolidatedCount: 0, archivedCount: 0, totalConsolidated: 0, repeatsFolded: 0,
+            consolidated: [], batchesApplied: 0, totalBatches: batches.length + (fittingError ? 1 : 0) };
+        try {
+            for (const batch of batches) {
+                refuseIfGrowthPaused();
+                if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during consolidation — result discarded.');
+                opts.onProgress?.({ applied: totals.batchesApplied, total: totals.totalBatches });
+                const { consolidated, sourceIds } = await consolidateEvidence(name, { batch, trigger: opts.trigger });
+                if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during consolidation — result discarded.');
+                const stats = applyConsolidation(name, consolidated, sourceIds);
+                totals.consolidatedCount += stats.consolidatedCount;
+                totals.archivedCount += stats.archivedCount;
+                totals.repeatsFolded += stats.repeatsFolded || 0;
+                totals.totalConsolidated = stats.totalConsolidated;
+                totals.consolidated.push(...consolidated);
+                totals.batchesApplied++;
+                opts.onProgress?.({ applied: totals.batchesApplied, total: totals.totalBatches });
+            }
+            if (fittingError) throw fittingError;
+        } catch (err) {
+            Object.assign(err, { batchesApplied: totals.batchesApplied, totalBatches: totals.totalBatches });
+            if (!isCancellation(err)) err.message += ` ${totals.batchesApplied} of ${totals.totalBatches} batches applied; applied batches were kept.`;
+            throw err;
+        }
+        return totals;
+    } finally {
+        state.consolidationInFlight.delete(name);
+    }
 }
 
 // ─── Profile regeneration from existing evidence (Slice 3) ───────────────────
@@ -832,7 +984,8 @@ export async function regenerateProfile(name) {
         canon = extractCanonFromEntry(content);
     } catch { /* ignore */ }
 
-    const profile = await generateProfile(name, allEvidence, canon);
+    let inputFit;
+    const profile = await generateProfile(name, allEvidence, canon, fit => { inputFit = fit; });
 
     // Apply user overrides (Slice 3)
     const overrides = getUserOverrides(name);
@@ -844,7 +997,7 @@ export async function regenerateProfile(name) {
         }
     }
 
-    return { observations: allEvidence, profile: finalProfile, canon };
+    return { observations: allEvidence, profile: finalProfile, canon, inputFit };
 }
 
 // ─── Continuous incremental capture (Part A — the primary fix) ───────────────
@@ -886,7 +1039,7 @@ function getEligibleChatEnd(chat = getChat() || []) {
  * @param {number} sinceTs — the watermark (only messages newer than this)
  * @returns {{text:string, maxTs:number, count:number}|null}
  */
-function buildDeltaWindow(sinceTs, maxMessages = DELTA_MAX_MESSAGES, minMessages = DELTA_MIN_MESSAGES, sinceCursor = null) {
+function buildDeltaWindow(sinceTs, maxMessages = DELTA_MAX_MESSAGES, minMessages = DELTA_MIN_MESSAGES, sinceCursor = null, stampIdentity = true) {
     const chat = getChat();
     if (!chat || !chat.length) return null;
 
@@ -924,6 +1077,7 @@ function buildDeltaWindow(sinceTs, maxMessages = DELTA_MAX_MESSAGES, minMessages
     // the cap accrued since the last cadence fire, processing the oldest batch
     // first and advancing the watermark to its max lets the next fire continue
     // forward — no un-processed messages are leapfrogged.
+    candidates.sort((a, b) => a.ts - b.ts || a.idx - b.idx);
     const window = candidates.slice(0, maxMessages);
 
     const lines = [];
@@ -943,8 +1097,8 @@ function buildDeltaWindow(sinceTs, maxMessages = DELTA_MAX_MESSAGES, minMessages
         lines.push(`[${idx}] ${name}: ${text}`);
     }
 
-    const lastIdentity = lastIndex === null || lastIndex < 0 ? null : getOrCreateReceiptIdentity(chat[lastIndex]);
-    return { text: lines.join('\n'), maxTs, lastIndex, lastIdentity, count: lines.length };
+    const lastIdentity = !stampIdentity || lastIndex === null || lastIndex < 0 ? null : getOrCreateReceiptIdentity(chat[lastIndex]);
+    return { text: lines.join('\n'), maxTs, lastIndex, lastIdentity, boundary: chat[lastIndex], count: lines.length, windowCount: window.length };
 }
 
 /**
@@ -993,7 +1147,7 @@ export async function runContinuousCapture(name, opts = {}) {
     if (uid === null || uid === undefined) return null;
 
     const sinceTs = getCaptureWatermark(name);
-    const delta = buildDeltaWindow(sinceTs, opts.maxMessages, opts.minMessages, getCaptureCursor(name));
+    let delta = buildDeltaWindow(sinceTs, opts.maxMessages, opts.minMessages, getCaptureCursor(name));
     if (!delta) return null;
     if (!delta.text) {
         if (!setCaptureWatermark(name, delta.maxTs, delta.lastIndex, delta.lastIdentity)) throw new Error('Evidence cursor could not be saved.');
@@ -1015,25 +1169,42 @@ export async function runContinuousCapture(name, opts = {}) {
 
     if (!scopeStillCurrent(scopeBefore).ok) return null;
 
-    const worldState = getWorldStateFactual();
-    const chronicle = getLatestChronicleEntry();
+    const context = { worldState: getWorldStateFactual(), chronicle: getLatestChronicleEntry() };
 
-    const userContent = [
+    const buildContent = text => [
         `<target_npc>${name}</target_npc>`,
         '',
         existingContext ? `<existing_context>\n${existingContext}\n</existing_context>` : '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
-        chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
+        context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '',
         '',
         '<recent_messages>',
-        delta.text,
+        text,
         '</recent_messages>',
         '',
         '='.repeat(60),
-        `Extract behavioral observations about ${name} from these recent messages. Output only JSON.`,
+        `Extract behavioral observations about ${name} from these recent messages. ${GROWTH_EVIDENCE_RESPONSE.reminder}`,
     ].filter(Boolean).join('\n');
 
-    const rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries, trigger: opts.trigger ?? null });
+    if (getSettings().contextLimit > 0) {
+        const windows = Array.from({ length: delta.windowCount }, (_, i) => buildDeltaWindow(sinceTs, i + 1, 1, getCaptureCursor(name), false));
+        const count = await fitGrowthWindow(GROWTH_EVIDENCE_PROMPT, delta.windowCount,
+            n => buildContent(windows[n - 1]?.text || ''),
+            { dropContext: () => dropGrowthOptionalContext(context),
+                minimumCount: windows.findIndex(window => window?.text) + 1 });
+        delta = windows[count - 1];
+        delta.lastIdentity = getOrCreateReceiptIdentity(delta.boundary);
+    }
+    const userContent = buildContent(delta.text);
+
+
+    let rawResponse;
+    try {
+        rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries, trigger: opts.trigger ?? null });
+    } catch (err) {
+        err.fittedMessages = delta.windowCount;
+        throw err;
+    }
     // KNOWLEDGE-04: the API await is the long gap. A chat switch during it
     // means these observations belong to the outgoing chat and MUST NOT be
     // appended through the now-current evidence store — the caller's outer
@@ -1044,9 +1215,11 @@ export async function runContinuousCapture(name, opts = {}) {
         return null;
     }
     const cleaned = normaliseOutput(rawResponse);
-    const result = parseJsonLenient(cleaned);
+    // Throws before the append below, so a wrong-shape reply leaves the
+    // capture cursor where it was (see parseEvidenceReply).
+    const result = parseEvidenceReply(cleaned, 'growth_continuous_capture');
 
-    const observations = Array.isArray(result.observations) ? result.observations : [];
+    const observations = result.observations;
     const chat = getChat() || [];
 
     // Validate quotes (same two-stage pipeline as captureEvidence).
@@ -1254,7 +1427,20 @@ export async function runIlsBackfillCapture(name, opts = {}) {
     // Process the OLDEST `maxMessages` of the pending set. Advancing the
     // backfill watermark only across this batch means repeat runs continue
     // forward rather than leapfrogging the remainder.
-    const window = pending.slice(0, maxMessages);
+    // With budgeting enabled, establish whole timestamp groups BEFORE the
+    // empty-text shortcut can commit a cursor. A stripped prefix may otherwise
+    // hide narrative at the same timestamp just beyond the message cap.
+    const ends = [];
+    const budgetEnabled = getSettings().contextLimit > 0;
+    if (budgetEnabled) {
+        for (let i = 0; i < pending.length; i++) {
+            if (i + 1 === pending.length || pending[i + 1].ts !== pending[i].ts) {
+                ends.push(i + 1);
+                if (i + 1 >= maxMessages) break;
+            }
+        }
+    }
+    let window = pending.slice(0, budgetEnabled ? ends[ends.length - 1] : maxMessages);
 
     // Build the formatted message string for the evidence prompt. We use the
     // ORIGINAL message text (verbatim), not the summary. The idx is synthetic
@@ -1266,9 +1452,10 @@ export async function runIlsBackfillCapture(name, opts = {}) {
     // stripping still advances the watermark. Otherwise the next run re-
     // selects the same batch, strips it to nothing again, and Catch Up's
     // phase 1 sees no watermark movement — a permanent hard stop (item 6 fix).
+    const formatWindow = entries => {
     const lines = [];
     let maxTs = backfillWm ?? 0;
-    for (const entry of window) {
+    for (const entry of entries) {
         // Advance the watermark across every entry in the batch, even those
         // that produce no line — they WERE processed, there was just nothing
         // quotable in them.
@@ -1283,6 +1470,10 @@ export async function runIlsBackfillCapture(name, opts = {}) {
         const tag = entry.fromSummary ? '[restored]' : '';
         lines.push(`${tag}[${entry.idx}] ${name2}: ${text}`);
     }
+
+        return { lines, maxTs };
+    };
+    let { lines, maxTs } = formatWindow(window);
 
     if (lines.length === 0) {
         // No quotable text survived stripping — but the batch WAS processed.
@@ -1303,30 +1494,51 @@ export async function runIlsBackfillCapture(name, opts = {}) {
 
     if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during backfill — result discarded.');
 
-    const worldState = getWorldStateFactual();
-    const chronicle = getLatestChronicleEntry();
+    const context = { worldState: getWorldStateFactual(), chronicle: getLatestChronicleEntry() };
 
-    const userContent = [
+    const buildContent = text => [
         `<target_npc>${name}</target_npc>`,
         '',
         existingContext ? `<existing_context>\n${existingContext}\n</existing_context>` : '',
-        worldState ? `<world_state>\n${worldState}\n</world_state>` : '',
-        chronicle ? `<chronicle>\n${chronicle}\n</chronicle>` : '',
+        context.worldState ? `<world_state>\n${context.worldState}\n</world_state>` : '',
+        context.chronicle ? `<chronicle>\n${context.chronicle}\n</chronicle>` : '',
         '',
         '<messages>',
-        lines.join('\n'),
+        text,
         '</messages>',
         '',
         '='.repeat(60),
-        `Extract behavioral observations about ${name} from these messages. Output only JSON.`,
+        `Extract behavioral observations about ${name} from these messages. ${GROWTH_EVIDENCE_RESPONSE.reminder}`,
     ].filter(Boolean).join('\n');
 
-    const rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries: _retries });
+    // Fit only at the timestamp-safe boundaries selected above.
+    if (budgetEnabled) {
+        const groups = await fitGrowthWindow(GROWTH_EVIDENCE_PROMPT, ends.length,
+            n => buildContent(formatWindow(pending.slice(0, ends[n - 1])).lines.join('\n')),
+            { dropContext: () => dropGrowthOptionalContext(context),
+                minimumCount: ends.findIndex(end => formatWindow(pending.slice(0, end)).lines.length) + 1 });
+        window = pending.slice(0, ends[groups - 1]);
+        ({ lines, maxTs } = formatWindow(window));
+    }
+    const userContent = buildContent(lines.join('\n'));
+
+
+    let rawResponse;
+    try {
+        rawResponse = await ktFetchFromApi(GROWTH_EVIDENCE_PROMPT, userContent, { retries: _retries });
+    } catch (err) {
+        // A timestamp-only cursor cannot retry a partial simultaneous group.
+        err.fittedMessages = window.length;
+        err.retryBoundaries = budgetEnabled ? ends.filter(end => end < window.length) : null;
+        throw err;
+    }
     if (!scopeStillCurrent(scopeBefore).ok) throw new Error('Chat changed during backfill — result discarded.');
     const cleaned = normaliseOutput(rawResponse);
-    const result = parseJsonLenient(cleaned);
+    // Throws before the watermark commit below, so a wrong-shape reply leaves
+    // lastBackfillTs where it was (see parseEvidenceReply).
+    const result = parseEvidenceReply(cleaned, 'growth_backfill');
 
-    const observations = Array.isArray(result.observations) ? result.observations : [];
+    const observations = result.observations;
 
     // Only supplied originals may verify; summary containers never own their receipts.
     const admitted = verifyGrowthObservations(observations, window.map(entry => ({
@@ -1434,7 +1646,7 @@ export async function runCatchUpCapture(name, onProgress) {
     // watermark stops advancing (= no more pending history to process) or the
     // safety cap is hit.
     //
-    // On a token-limit (length) error, the batch size is halved and retried
+    // On an output-length error, shrink the fitted window and retry
     // (adaptive halving). Reasoning models are non-deterministic — a batch of
     // 80 messages that spiraled past the token budget will often succeed as two
     // batches of 40. This lets catch-up push through rich content that would
@@ -1455,22 +1667,27 @@ export async function runCatchUpCapture(name, onProgress) {
                 result = await runIlsBackfillCapture(name, { maxMessages: batchSize, _retries: 0 });
             } catch (err) {
                 if (isCancellation(err) || !scopeStillCurrent(scopeBefore).ok) throw err;
-                // Length error → halve the batch and retry the SAME messages.
+                // Output length → retry the SAME messages with a smaller window.
+                // Local refusals already tested the minimum narrative window.
                 // The watermark hasn't advanced (the error happens before
                 // setBackfillWatermark), so a smaller batch re-attempts the
                 // oldest pending messages.
                 successes = 0; // reset AIMD success streak
-                if (err._isLengthError && batchSize > ADAPTIVE_MIN_BATCH) {
-                    const halved = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(batchSize / 2));
+                const sentSize = err.fittedMessages ?? batchSize;
+                const target = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(sentSize / 2));
+                const halved = err.retryBoundaries
+                    ? Math.max(0, ...err.retryBoundaries.filter(end => end <= target && end >= ADAPTIVE_MIN_BATCH))
+                    : target;
+                if (err._isLengthError && halved >= ADAPTIVE_MIN_BATCH && halved < sentSize) {
                     console.warn(
-                        `[MWT:Knowledge] Catch-up backfill batch ${i + 1} hit token limit at ${batchSize} msgs. ` +
+                        `[MWT:Knowledge] Catch-up backfill batch ${i + 1} hit token limit at ${sentSize} msgs. ` +
                         `Halving to ${halved} and retrying.`
                     );
                     batchSize = halved;
                     i--; // don't consume a loop iteration for the retry
                     continue;
                 }
-                // Non-length error, or already at minimum batch size — record
+                // Other error, or already at minimum batch size — record
                 // and stop the phase. Partial progress (prior batches + their
                 // watermark advances) is retained.
                 console.warn(`[MWT:Knowledge] Catch-up backfill batch ${i + 1} failed:`, err.message);
@@ -1516,7 +1733,7 @@ export async function runCatchUpCapture(name, onProgress) {
     // and further batches would be noise. The remaining stragglers are picked
     // up by the next regular capture or the auto-capture cadence.
     //
-    // Same adaptive-halving + AIMD strategy as Phase 1 on length errors.
+    // Same adaptive-halving + AIMD strategy for output length.
     {
         let batchSize = DELTA_MAX_MESSAGES;
         let successes = 0;
@@ -1527,10 +1744,11 @@ export async function runCatchUpCapture(name, onProgress) {
             } catch (err) {
                 if (isCancellation(err) || !scopeStillCurrent(scopeBefore).ok) throw err;
                 successes = 0;
-                if (err._isLengthError && batchSize > ADAPTIVE_MIN_BATCH) {
-                    const halved = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(batchSize / 2));
+                const sentSize = err.fittedMessages ?? batchSize;
+                const halved = Math.max(ADAPTIVE_MIN_BATCH, Math.floor(sentSize / 2));
+                if (err._isLengthError && halved < sentSize) {
                     console.warn(
-                        `[MWT:Knowledge] Catch-up live batch ${i + 1} hit token limit at ${batchSize} msgs. ` +
+                        `[MWT:Knowledge] Catch-up live batch ${i + 1} hit token limit at ${sentSize} msgs. ` +
                         `Halving to ${halved} and retrying.`
                     );
                     batchSize = halved;

@@ -26,9 +26,9 @@
  * from day one so no migration is needed later.
  */
 
-import { getChatMeta, persistChatMeta, preserveQuarantinedRecords, getChat, sendDateToMs } from '../core/index.js';
+import { getChatMeta, persistChatMeta, preserveQuarantinedRecords, getChat, sendDateToMs, record } from '../core/index.js';
 import { GROWTH_EVIDENCE_KEY } from './state.js';
-import { knowledgeEvidenceSchema } from './schema.js';
+import { knowledgeEvidenceSchema, checkConsolidated } from './schema.js';
 import { fingerprintValue } from '../core/quarantine.js';
 import { clonePlainData } from '../core/schema.js';
 import { getReceiptIdentity } from '../core/message_identity.js';
@@ -438,6 +438,7 @@ export function mergeEvidenceFiles(keepName, mergeName, tag) {
             ...obs,
             id: rewrite(obs.id),
             sources: Array.isArray(obs.sources) ? obs.sources.map(rewrite) : obs.sources,
+            ...(Array.isArray(obs.mergedFrom) ? { mergedFrom: obs.mergedFrom.map(remapConsolidated) } : {}),
         }
         : obs);
 
@@ -501,6 +502,7 @@ export function mergeEvidenceFiles(keepName, mergeName, tag) {
 export function clearEvidence(name) {
     const file = getEvidenceFile(name, false);
     if (!file) return false;
+    const consolidatedHighWater = consolidatedIdHighWater(file);
     file.raw = [];
     file.consolidated = [];
     file.archivedRaw = [];
@@ -513,6 +515,7 @@ export function clearEvidence(name) {
     // the file. Resetting it would lose when the NPC was first enrolled and make
     // "how long has this character been tracked" unanswerable.
     file.meta = {
+        consolidatedHighWater,
         createdAt: file.meta?.createdAt ?? Date.now(),
         updatedAt: Date.now(),
         lastProfileAt: null,
@@ -535,6 +538,7 @@ export function clearAllEvidence() {
     const map = getEvidenceMap();
     let count = 0;
     for (const name of Object.keys(map)) {
+        const consolidatedHighWater = consolidatedIdHighWater(map[name]);
         map[name].raw = [];
         map[name].consolidated = [];
         map[name].archivedRaw = [];
@@ -543,6 +547,7 @@ export function clearAllEvidence() {
         map[name].enrolled = true;
         // Preserve createdAt — see clearEvidence().
         map[name].meta = {
+            consolidatedHighWater,
             createdAt: map[name].meta?.createdAt ?? Date.now(),
             updatedAt: Date.now(),
             lastProfileAt: null,
@@ -604,6 +609,7 @@ export function orphanedProfilesWarning(orphaned, { prospective = false } = {}) 
  * @param {EvidenceFile} file
  */
 function touch(file) {
+    file.meta ||= {};
     file.meta.updatedAt = Date.now();
     return saveEvidenceMap();
 }
@@ -629,13 +635,83 @@ function obsIdSequence(file, tier) {
     const prefix = tier === 'consolidated' ? 'con-' : 'obs-';
     const scan = tier === 'raw'
         ? [...(file.raw || []), ...(file.archivedRaw || [])]
-        : (file.consolidated || []);
-    let max = 0;
+        : [...walkConsolidated(file.consolidated)];
+    let max = tier === 'consolidated' && Number.isSafeInteger(file.meta?.consolidatedHighWater)
+        ? Math.max(0, file.meta.consolidatedHighWater) : 0;
     for (const entry of scan) {
-        const m = String(entry.id || '').match(/\d+$/);
-        if (m) max = Math.max(max, parseInt(m[0], 10));
+        const seq = obsSeq(entry.id);
+        if (seq != null) max = Math.max(max, seq);
     }
-    return () => `${prefix}${String(++max).padStart(3, '0')}`;
+    return () => {
+        max++;
+        if (tier === 'consolidated') {
+            file.meta ||= {};
+            file.meta.consolidatedHighWater = max;
+        }
+        return `${prefix}${String(max).padStart(3, '0')}`;
+    };
+}
+
+/** Reserve live, nested, and retired claim IDs even when evidence is cleared. */
+function consolidatedIdHighWater(file) {
+    let max = Number.isSafeInteger(file.meta?.consolidatedHighWater)
+        ? Math.max(0, file.meta.consolidatedHighWater) : 0;
+    for (const entry of walkConsolidated(file.consolidated)) {
+        const seq = obsSeq(entry.id);
+        if (seq != null) max = Math.max(max, seq);
+    }
+    return max;
+}
+
+/**
+ * Numeric suffix of an observation/claim id ("obs-007" → 7); null when the id
+ * has no trailing digits. Raw ids are minted from a sequence that scans
+ * raw ∪ archivedRaw, so the value rises monotonically as evidence arrives —
+ * the property the auto-consolidation watermark relies on to mean "evidence
+ * no previous pass has seen" (auto_consolidation.js).
+ *
+ * @param {string} id
+ * @returns {number|null}
+ */
+export function obsSeq(id) {
+    const m = String(id || '').match(/\d+$/);
+    return m ? parseInt(m[0], 10) : null;
+}
+
+/**
+ * Highest raw-id sequence in the file (raw ∪ archivedRaw — the same scan the
+ * id minter uses), so every observation captured after this call gets a
+ * higher sequence. The auto-consolidation driver stamps it at each attempt:
+ * the failure backoff counts only evidence captured since that attempt.
+ *
+ * @param {EvidenceFile} file
+ * @returns {number} 0 for an empty/absent file
+ */
+export function rawSeqHighWater(file) {
+    let max = 0;
+    for (const entry of [...(file?.raw || []), ...(file?.archivedRaw || [])]) {
+        const seq = obsSeq(entry?.id);
+        if (seq != null && seq > max) max = seq;
+    }
+    return max;
+}
+
+/**
+ * Whether an automatic consolidation pass may present this raw observation:
+ * non-canon, never restored by the user's Expand (an undone claim must not be
+ * redone behind their back — only a manual pass presents those again), and
+ * carrying a numeric id above the watermark (no earlier pass has seen it).
+ * Ids without a numeric suffix can't be ordered against the watermark, so
+ * they are left to manual passes too.
+ *
+ * @param {object} o — raw observation
+ * @param {number} watermark
+ * @returns {boolean}
+ */
+export function isUnseenForAuto(o, watermark) {
+    if (!o || o.canon || o.expandedAt != null) return false;
+    const seq = obsSeq(o.id);
+    return seq != null && seq > watermark;
 }
 
 /**
@@ -821,7 +897,7 @@ export function deleteRawObservation(name, id) {
     if (file.raw.length === before) return false;
 
     // Clean up dangling back-references in consolidated entries.
-    for (const con of (file.consolidated || [])) {
+    for (const con of walkConsolidated(file.consolidated)) {
         if (Array.isArray(con.sources)) {
             con.sources = con.sources.filter(s => s !== id);
         }
@@ -859,21 +935,38 @@ export function toggleCanon(name, id, value) {
  * They remain in raw[] and are passed to the profile generator separately.
  *
  * @param {string} name — NPC name
+ * @param {{limit?:number, unseenOnly?:boolean}} [opts] — the automatic
+ *   backlog driver's selection. `unseenOnly` keeps only the observations no
+ *   earlier pass has presented ({@link isUnseenForAuto}), lowest id first.
+ *   It must be the UNSEEN ones: the oldest raws in stored order are the
+ *   uncited stayers earlier passes already looked at, and a batch drawn from
+ *   them re-sends the same stayers every time while new evidence waits
+ *   behind them forever. Lowest-id-first also keeps the watermark exact (see
+ *   applyConsolidation). `limit` caps the batch at the first N. Both absent
+ *   = present the whole pool (the manual button's behaviour, unchanged).
  * @returns {Array<{numericId:number, id:string, category:string, claim:string, quote:string, canon:boolean}>}
  */
-export function getRawForConsolidation(name) {
+export function getRawForConsolidation(name, { limit, unseenOnly = false } = {}) {
     const file = getEvidenceFile(name, false);
     if (!file) return [];
-    return (file.raw || [])
-        .filter(o => !o.canon) // canon stays raw, never consolidated away
-        .map((o, i) => ({
-            numericId: i + 1,
-            id: o.id,
-            category: validCategory(o.category),
-            claim: o.claim,
-            quote: o.quote,
-            canon: !!o.canon,
-        }));
+    let nonCanon = (file.raw || []).filter(o => !o.canon); // canon stays raw, never consolidated away
+    if (unseenOnly) {
+        const { watermark } = readAutoConsolidationState(file);
+        nonCanon = nonCanon
+            .map((o, index) => ({ o, index, seq: obsSeq(o.id) }))
+            .filter(entry => isUnseenForAuto(entry.o, watermark))
+            .sort((a, b) => a.seq - b.seq || a.index - b.index)
+            .map(entry => entry.o);
+    }
+    if (Number.isFinite(limit) && limit > 0) nonCanon = nonCanon.slice(0, Math.trunc(limit));
+    return nonCanon.map((o, i) => ({
+        numericId: i + 1,
+        id: o.id,
+        category: validCategory(o.category),
+        claim: o.claim,
+        quote: o.quote,
+        canon: !!o.canon,
+    }));
 }
 
 /**
@@ -896,13 +989,14 @@ export function getRawForConsolidation(name) {
  *
  * @param {string} name — NPC name
  * @param {Array<{category:string, claim:string, sources:number[], confidence?:string}>} consolidated — from the API
- * @returns {{consolidatedCount:number, archivedCount:number, totalConsolidated:number}}
+ * @returns {{consolidatedCount:number, archivedCount:number, totalConsolidated:number, repeatsFolded:number}}
  *   `consolidatedCount` counts the claims ADDED by this pass;
- *   `totalConsolidated` is the size of the tier afterwards.
+ *   `totalConsolidated` is the size of the tier afterwards; `repeatsFolded`
+ *   counts the reply's repeated claims that were kept once.
  */
 export function applyConsolidation(name, consolidated, sourceIds) {
     const file = getEvidenceFile(name, false);
-    if (!file) return { consolidatedCount: 0, archivedCount: 0, totalConsolidated: 0 };
+    if (!file) return { consolidatedCount: 0, archivedCount: 0, totalConsolidated: 0, repeatsFolded: 0 };
     if (!file.raw) file.raw = [];
     if (!file.consolidated) file.consolidated = [];
     if (!file.archivedRaw) file.archivedRaw = [];
@@ -931,6 +1025,21 @@ export function applyConsolidation(name, consolidated, sourceIds) {
     const nextConsolidatedId = obsIdSequence(file, 'consolidated');
     const newConsolidated = [];
     const consumedRawIds = new Set();
+    // A reply can list the same claim more than once. Small local models can
+    // repeat their whole list until they hit Max Tokens, and every copy cites
+    // the same raws — still in raw[] until this loop ends, so each copy passes
+    // the source checks below. Keep the first copy of each claim and fold any
+    // later copy's sources into it.
+    const firstByClaim = new Map();
+    let repeatsFolded = 0;
+    const seenSpan = (ids) => {
+        const timestamps = ids
+            .map(id => file.raw.find(o => o.id === id)?.ts)
+            .filter(t => typeof t === 'number');
+        return timestamps.length > 0
+            ? { firstSeen: Math.min(...timestamps), lastSeen: Math.max(...timestamps) }
+            : { firstSeen: null, lastSeen: null };
+    };
     for (const con of consolidated) {
         if (!con || !con.claim) continue;
         const resolvedSourceIds = (Array.isArray(con.sources) ? con.sources : [])
@@ -945,24 +1054,45 @@ export function applyConsolidation(name, consolidated, sourceIds) {
         if (validSourceIds.length === 0) continue; // all sources deleted during the call — inadmissible
         validSourceIds.forEach(id => consumedRawIds.add(id));
 
+        const category = validCategory(con.category);
+        const claim = String(con.claim).trim();
+        const key = claimIdentityKey(category, claim);
+        const first = firstByClaim.get(key);
+        if (first) {
+            // The first copy keeps its id and confidence; a repeat only adds
+            // any sources the first copy did not already cite.
+            for (const id of validSourceIds) {
+                if (!first.sources.includes(id)) first.sources.push(id);
+            }
+            Object.assign(first, seenSpan(first.sources));
+            repeatsFolded++;
+            continue;
+        }
+
         // Compute firstSeen/lastSeen from the source observations.
         // KNOWLEDGE-08: use validSourceIds (filtered above) so timestamps
         // aren't computed from deleted observations.
-        const sourceObs = validSourceIds
-            .map(id => file.raw.find(o => o.id === id))
-            .filter(Boolean);
-        const timestamps = sourceObs.map(o => o.ts).filter(t => typeof t === 'number');
-        const firstSeen = timestamps.length > 0 ? Math.min(...timestamps) : null;
-        const lastSeen = timestamps.length > 0 ? Math.max(...timestamps) : null;
+        const { firstSeen, lastSeen } = seenSpan(validSourceIds);
 
-        newConsolidated.push({
+        const entry = {
             id: nextConsolidatedId(),
-            category: validCategory(con.category),
-            claim: String(con.claim).trim(),
+            category,
+            claim,
             sources: validSourceIds,
             firstSeen,
             lastSeen,
             confidence: ['high', 'medium', 'low'].includes(con.confidence) ? con.confidence : 'medium',
+        };
+        newConsolidated.push(entry);
+        firstByClaim.set(key, entry);
+    }
+    if (repeatsFolded > 0) {
+        console.warn(`[MWT:Knowledge] The consolidation reply for "${name}" repeated ${repeatsFolded} claim(s); each was kept once.`);
+        record({
+            level: 'warn',
+            module: 'knowledge',
+            event: 'consolidation_repeats_folded',
+            detail: { repeats: repeatsFolded, claims: newConsolidated.length },
         });
     }
 
@@ -980,12 +1110,218 @@ export function applyConsolidation(name, consolidated, sourceIds) {
     // never be a replacement.
     file.consolidated.push(...newConsolidated);
 
+    // Auto-consolidation watermark ("evidence a pass has seen"): this pass
+    // PRESENTED every id in numericToId and the model answered, so automatic
+    // passes must not present those observations again — uncited ones stay
+    // raw as stayers, and only a manual pass (whole pool) re-presents them.
+    // That holds for a zero-claim answer too: the model looked at the batch
+    // and found nothing, and re-sending the identical batch would get the
+    // same answer (thrown errors never reach this point, so an API or parse
+    // failure leaves the watermark alone and the batch is retried).
+    //
+    // The advance stops below any unseen observation the pass did NOT
+    // present — otherwise raising the watermark past it would mark evidence
+    // as seen that no model ever saw. Automatic batches take the lowest
+    // unseen ids, so this only bites on duplicate sequences (merged
+    // `tag::obs-NNN` ids share a number with native ones). Manual passes stamp
+    // the same watermark and, when they distil something, clear the
+    // automatic failure count: a working pass is the best evidence the
+    // backoff no longer needs to hold the trigger back.
+    let maxSeq = null;
+    const presentedIds = new Set();
+    for (const id of numericToId.values()) {
+        presentedIds.add(id);
+        const seq = obsSeq(id);
+        if (seq != null && (maxSeq == null || seq > maxSeq)) maxSeq = seq;
+    }
+    if (maxSeq != null) {
+        const acMeta = ensureAutoConsolidationMeta(file);
+        const previous = readAutoConsolidationState(file).watermark;
+        let next = maxSeq;
+        for (const o of file.raw) {
+            if (presentedIds.has(o.id) || !isUnseenForAuto(o, previous)) continue;
+            const seq = obsSeq(o.id);
+            if (seq <= next) next = seq - 1;
+        }
+        if (next > previous) acMeta.watermark = next;
+        if (newConsolidated.length > 0) acMeta.failures = 0;
+    }
+
     if (!touch(file).ok) throw new Error('Consolidated evidence could not be saved.');
     return {
         consolidatedCount: newConsolidated.length,
         archivedCount,
         totalConsolidated: file.consolidated.length,
+        repeatsFolded,
     };
+}
+
+// ─── Auto-consolidation bookkeeping (backlog management) ─────────────────────
+
+/**
+ * Defensive read of an evidence file's auto-consolidation state. The
+ * container only exists once a consolidation pass has stamped it, and every
+ * pre-feature file predates it entirely, so readers must tolerate
+ * absent/partial state.
+ *
+ * @param {EvidenceFile} file
+ * @returns {{watermark:number, failures:number, attemptHighWater:number}}
+ *   `watermark` = highest raw-id sequence a consolidation pass has presented
+ *   and got an answer for; `failures` = consecutive automatic passes that
+ *   errored or yielded no admissible claims; `attemptHighWater` = the file's
+ *   highest raw-id sequence when the last automatic attempt started (the
+ *   backoff counts evidence captured after it). A container written before
+ *   `attemptHighWater` existed falls back to the watermark.
+ */
+export function readAutoConsolidationState(file) {
+    const meta = file?.meta?.autoConsolidation;
+    const watermark = Number.isFinite(meta?.watermark) ? meta.watermark : 0;
+    const failures = Number.isFinite(meta?.failures) ? Math.max(0, Math.trunc(meta.failures)) : 0;
+    const attemptHighWater = Number.isFinite(meta?.attemptHighWater) ? meta.attemptHighWater : watermark;
+    return { watermark, failures, attemptHighWater };
+}
+
+/** Create (or return) the file's autoConsolidation meta container. */
+function ensureAutoConsolidationMeta(file) {
+    if (!file.meta || typeof file.meta !== 'object') file.meta = {};
+    const existing = file.meta.autoConsolidation;
+    if (existing !== null && typeof existing === 'object' && !Array.isArray(existing)) return existing;
+    return (file.meta.autoConsolidation = { watermark: 0, failures: 0, lastAttemptAt: null, lastSuccessAt: null });
+}
+
+/**
+ * Stamp the outcome of an AUTOMATIC consolidation attempt. Manual passes
+ * never call this — their watermark advance (and, on a pass that distils
+ * something, the failure reset) happens inside {@link applyConsolidation}.
+ *
+ * `ok: true`  — the pass distilled at least one claim: reset the failures.
+ * `ok: false` — the pass errored or returned nothing admissible: count it, so
+ *   the evidence-denominated backoff (auto_consolidation.js backoffRequired)
+ *   raises the bar for the next attempt.
+ *
+ * @param {string} name — NPC name
+ * @param {{ok:boolean, attemptHighWater?:number}} outcome — `attemptHighWater`
+ *   is {@link rawSeqHighWater} taken BEFORE the attempt, so evidence captured
+ *   while the call was in flight still counts toward the next retry's bar.
+ * @returns {boolean} true when the stamp was saved
+ */
+export function recordAutoConsolidationOutcome(name, { ok, attemptHighWater } = {}) {
+    const file = getEvidenceFile(name, false);
+    if (!file) return false;
+    const meta = ensureAutoConsolidationMeta(file);
+    meta.lastAttemptAt = Date.now();
+    if (Number.isFinite(attemptHighWater)) meta.attemptHighWater = attemptHighWater;
+    if (ok) {
+        meta.failures = 0;
+        meta.lastSuccessAt = Date.now();
+    } else {
+        meta.failures = readAutoConsolidationState(file).failures + 1;
+    }
+    return touch(file).ok;
+}
+
+// ─── Repeated claims (one reply that listed a claim twice) ───────────────────
+
+/**
+ * Identity of a consolidated claim for repeat detection: its category plus
+ * its text with case, punctuation and spacing ignored.
+ *
+ * @param {string} category
+ * @param {string} claim
+ * @returns {string}
+ */
+export function claimIdentityKey(category, claim) {
+    const text = String(claim ?? '').toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+    return `${String(category ?? '')}|${text}`;
+}
+
+/**
+ * Positions of the claims in one file that repeat an earlier claim exactly:
+ * the same {@link claimIdentityKey} and the same non-empty set of sources.
+ * Only a consolidation reply that listed a claim twice produces these
+ * ({@link applyConsolidation} folds them now; replies applied before that fix
+ * did not). The later copy adds nothing: the kept copy cites every source it
+ * cites, and those sources stay archived.
+ *
+ * Claims with the same text but different sources are NOT repeats. They are
+ * separate evidence for one behavior, and merging them changes a claim's
+ * source list, which this repair never does.
+ *
+ * @param {EvidenceFile} file
+ * @returns {Array<{index:number, keptIndex:number}>}
+ */
+function repeatedClaimPositions(file) {
+    const out = [];
+    const firstIndex = new Map();
+    (Array.isArray(file?.consolidated) ? file.consolidated : []).forEach((con, index) => {
+        if (!con || typeof con !== 'object' || !Array.isArray(con.sources) || con.sources.length === 0) return;
+        if (con.mergedFrom !== undefined || con.editedAt != null || con.canon) return;
+        const sources = [...new Set(con.sources.map(String))].sort();
+        const key = `${claimIdentityKey(con.category, con.claim)}|${JSON.stringify(sources)}`;
+        if (firstIndex.has(key)) out.push({ index, keptIndex: firstIndex.get(key) });
+        else firstIndex.set(key, index);
+    });
+    return out;
+}
+
+/**
+ * Read-only: list the consolidated claims that repeat an earlier claim with
+ * the same text and the same sources (see {@link repeatedClaimPositions}).
+ *
+ * @param {string} [name] — one NPC; omit for every NPC in this chat
+ * @returns {Array<{npc:string, keptId:string, removedId:string, category:string, sources:number}>}
+ */
+export function findRepeatedClaims(name) {
+    const map = getEvidenceMap();
+    const names = name == null ? Object.keys(map) : [name];
+    const rows = [];
+    for (const npc of names) {
+        const file = map[npc];
+        if (!file) continue;
+        for (const { index, keptIndex } of repeatedClaimPositions(file)) {
+            const con = file.consolidated[index];
+            rows.push({
+                npc,
+                keptId: file.consolidated[keptIndex].id,
+                removedId: con.id,
+                category: con.category,
+                sources: con.sources.length,
+            });
+        }
+    }
+    return rows;
+}
+
+/**
+ * Remove the repeats {@link findRepeatedClaims} lists, in one checked commit.
+ * The repeats are found again here rather than taken from a preview, so a
+ * claim edited or deleted since the preview is judged as it is now. No source
+ * moves: the kept copy still cites every removed copy's sources.
+ *
+ * @param {string} [name] — one NPC; omit for every NPC in this chat
+ * @returns {{ok:boolean, removed:number, npcs:string[], reason?:string}}
+ */
+export function removeRepeatedClaims(name) {
+    const map = getEvidenceMap();
+    const names = name == null ? Object.keys(map) : [name];
+    let removed = 0;
+    const npcs = [];
+    for (const npc of names) {
+        const file = map[npc];
+        if (!file) continue;
+        const drop = new Set(repeatedClaimPositions(file).map(p => p.index));
+        if (drop.size === 0) continue;
+        file.consolidated = file.consolidated.filter((_, index) => !drop.has(index));
+        if (file.meta && typeof file.meta === 'object') file.meta.updatedAt = Date.now();
+        removed += drop.size;
+        npcs.push(npc);
+    }
+    if (removed === 0) return { ok: true, removed: 0, npcs: [] };
+    const saved = saveEvidenceMap();
+    return saved.ok
+        ? { ok: true, removed, npcs }
+        : { ok: false, removed: 0, npcs: [], reason: saved.reason || 'Evidence could not be saved.' };
 }
 
 /**
@@ -995,15 +1331,111 @@ export function applyConsolidation(name, consolidated, sourceIds) {
  * @param {string} name — NPC name
  * @param {string} id — consolidated entry id (e.g. "con-1")
  * @param {{claim?:string, category?:string}} patch
- * @returns {boolean} true if updated
+ * @returns {boolean} true if saved or unchanged
  */
 export function updateConsolidated(name, id, patch) {
     const file = getEvidenceFile(name, false);
     if (!file) return false;
     const con = (file.consolidated || []).find(c => c.id === id);
     if (!con) return false;
-    if (patch.claim != null) con.claim = String(patch.claim).trim();
-    if (patch.category != null) con.category = validCategory(patch.category);
+    const claim = patch.claim != null ? String(patch.claim).trim() : con.claim;
+    if (!claim) return false;
+    const category = patch.category != null ? validCategory(patch.category) : con.category;
+    if (claim === con.claim && category === con.category) return true;
+    con.claim = claim;
+    con.category = category;
+    con.editedAt = Date.now();
+    return touch(file).ok;
+}
+
+/** Include undo history whenever walking claim ids or source references. */
+export function* walkConsolidated(claims = []) {
+    for (const claim of claims || []) {
+        yield claim;
+        if (Array.isArray(claim.mergedFrom)) yield* walkConsolidated(claim.mergedFrom);
+    }
+}
+
+/** Validate independently; one malformed or stale group cannot discard its siblings. */
+export function validateClaimMerges(file, groups, snapshot) {
+    const presented = new Map((snapshot || []).map(c => [c.id, c]));
+    const live = new Map((file?.consolidated || []).map(c => [c.id, c]));
+    const used = new Set();
+    const valid = [];
+    for (const group of Array.isArray(groups) ? groups : []) {
+        const confidence = mergeConfidence(group?.confidence);
+        if (!Array.isArray(group?.ids) || group.ids.length < 2
+            || new Set(group.ids).size !== group.ids.length
+            || typeof group.claim !== 'string' || !group.claim.trim()
+            || !confidence) continue;
+        const originals = group.ids.map(id => live.get(id));
+        if (group.ids.some((id, i) => used.has(id) || !presented.has(id) || !originals[i]
+            || !isClaimMergeEligible(originals[i])
+            || fingerprintValue(originals[i]) !== fingerprintValue(presented.get(id)))
+            || originals.some(c => c.category !== originals[0].category)) continue;
+        group.ids.forEach(id => used.add(id));
+        valid.push({ ids: [...group.ids], claim: group.claim.trim(), confidence });
+    }
+    return valid;
+}
+
+/** Case and spacing are not a reason to drop a group; a missing value is the lowest confidence. */
+function mergeConfidence(value) {
+    if (value == null || (typeof value === 'string' && !value.trim())) return 'low';
+    const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return ['low', 'medium', 'high'].includes(text) ? text : null;
+}
+
+/** An original must remain schema-valid after becoming nested undo history. */
+export function isClaimMergeEligible(claim) {
+    return !!claim && claim.editedAt == null && !claim.canon
+        && Array.isArray(claim.sources) && !checkConsolidated(claim);
+}
+
+/** Apply approved groups in one checked commit, rechecking the presented records. */
+export function applyClaimMerges(name, groups, snapshot) {
+    const file = getEvidenceFile(name, false);
+    const valid = validateClaimMerges(file, groups, snapshot);
+    if (!valid.length) return { ok: true, mergedCount: 0, createdCount: 0 };
+    const nextId = obsIdSequence(file, 'consolidated');
+    const removed = new Set();
+    const merged = [];
+    for (const group of valid) {
+        const originals = group.ids.map(id => file.consolidated.find(c => c.id === id));
+        const times = key => originals.map(c => c[key]).filter(Number.isFinite);
+        const first = times('firstSeen');
+        const last = times('lastSeen');
+        const candidate = { id: nextId(), category: originals[0].category, claim: group.claim,
+            confidence: group.confidence, sources: [...new Set(originals.flatMap(c => c.sources || []))],
+            firstSeen: first.length ? Math.min(...first) : null,
+            lastSeen: last.length ? Math.max(...last) : null,
+            mergedFrom: clonePlainData(originals), mergedAt: Date.now() };
+        if (checkConsolidated(candidate)) continue;
+        group.ids.forEach(id => removed.add(id));
+        merged.push(candidate);
+    }
+    if (!merged.length) {
+        _resetEvidenceStaging();
+        return { ok: true, mergedCount: 0, createdCount: 0 };
+    }
+    file.consolidated = [...file.consolidated.filter(c => !removed.has(c.id)), ...merged];
+    const saved = touch(file);
+    return saved.ok ? { ok: true, mergedCount: removed.size, createdCount: merged.length }
+        : { ok: false, mergedCount: 0, createdCount: 0, reason: saved.reason };
+}
+
+/** Undo exactly one merge level. Refuse rather than overwrite a colliding id. */
+export function unmergeConsolidated(name, id) {
+    const file = getEvidenceFile(name, false);
+    const claim = file?.consolidated?.find(c => c.id === id);
+    if (!Array.isArray(claim?.mergedFrom) || claim.mergedFrom.length < 2) return false;
+    const occupied = new Set(file.consolidated.filter(c => c.id !== id).map(c => c.id));
+    if (claim.mergedFrom.some(c => occupied.has(c.id))) return false;
+    // Reserve the retiring parent as well as every retained undo id.
+    file.meta ||= {};
+    file.meta.consolidatedHighWater = Math.max(file.meta.consolidatedHighWater || 0,
+        ...[...walkConsolidated(file.consolidated)].map(c => obsSeq(c.id) || 0));
+    file.consolidated = file.consolidated.flatMap(c => c.id === id ? clonePlainData(claim.mergedFrom) : [c]);
     return touch(file).ok;
 }
 
@@ -1040,12 +1472,19 @@ export function expandConsolidated(name, id) {
     const con = (file.consolidated || []).find(c => c.id === id);
     if (!con) return false;
 
-    // Restore archived source observations to raw[]
+    // Restore archived source observations to raw[]. Each is stamped
+    // `expandedAt`: the user just undid the claim built from it, so automatic
+    // consolidation must never present it again (isUnseenForAuto) — with the
+    // feature on, the next capture would otherwise rebuild the claim the user
+    // rejected. A manual Consolidate still includes it, exactly as before.
+    // The stamp matters most for files whose watermark predates the
+    // observation (claims consolidated before auto-consolidation existed).
     if (Array.isArray(con.sources)) {
+        const expandedAt = Date.now();
         for (const sourceId of con.sources) {
             const archivedIdx = (file.archivedRaw || []).findIndex(o => o.id === sourceId);
             if (archivedIdx !== -1) {
-                file.raw.push(file.archivedRaw[archivedIdx]);
+                file.raw.push({ ...file.archivedRaw[archivedIdx], expandedAt });
                 file.archivedRaw.splice(archivedIdx, 1);
             }
         }
@@ -1161,6 +1600,8 @@ export function getEvidenceForProfile(name) {
             canon: false,
             sources: con.sources || [],
             id: con.id,
+            editedAt: con.editedAt,
+            merged: Array.isArray(con.mergedFrom),
         });
     }
 

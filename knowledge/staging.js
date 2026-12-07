@@ -1,3 +1,4 @@
+import { knowledgeWindowNotice } from './input_budget.js';
 /**
  * knowledge/staging.js — Staging item construction, import/export, and
  * lorebook auto-discovery.
@@ -289,6 +290,7 @@ export function buildStagingItems(scanResult) {
         notes.push(`Field contract: ${flat.length} invalid model value(s) dropped whole — ${examples}${flat.length > 3 ? `; +${flat.length - 3} more` : ''}.`);
     }
     if (notes.length > 0) ktSetStatus(notes.join(' '), 'info');
+    for (const item of items) item.inputFitNotice = knowledgeWindowNotice(scanResult);
     return items;
 }
 
@@ -371,6 +373,8 @@ export function mergeScanResults(newItems, removeNotification) {
                     ...item,
                     id: existing.id,
                     edited: true,
+                    inputFitNotice: existing.inputFitNotice,
+                    supersededContent: existing.supersededContent,
                     reviewerBaseline: existing.reviewerBaseline ?? existing.proposedContent,
                     mergedContent: existing.mergedContent,
                     proposedContent: existing.mergedContent || existing.proposedContent,
@@ -386,7 +390,7 @@ export function mergeScanResults(newItems, removeNotification) {
                     ...item,
                     id: existing.id,
                     supersededContent: outgoingContent
-                        ? [...priorSuperseded, { content: outgoingContent, timestamp: Date.now() }]
+                        ? [...priorSuperseded, { content: outgoingContent, inputFitNotice: existing.inputFitNotice, timestamp: Date.now() }]
                         : priorSuperseded,
                 };
             }

@@ -7,7 +7,7 @@
  */
 
 import {
-    assertSameScope, captureScope, getLatestChronicleEntry,
+    assertSameScope, captureScope,
     getWorldStateFactual, isCancellation, normaliseOutput, parseJsonLenient,
     resolveApiCall, sameRevision, wrapTag, buildSafeCharacterContext, record,
 } from '../core/index.js';
@@ -19,7 +19,10 @@ import {
     newArcId, newBeatId, sanitizeArc, setArcsWithHistory, state,
     incrementPhase7Metrics, recordPhase7Request,
 } from './data.js';
-import { assessNewcomerEvidence, buildPlayerCharacterBlock, describeCastPolicyRequest, getRecentMessagesForPlan, storyPaletteProjection } from './generation.js';
+import {
+    assessNewcomerEvidence, buildPlayerCharacterBlock, collectRecentMessagesForPlan, describeCastPolicyRequest,
+    getPlannerChronicleContext, logPlannerContext, plannerChronicleLead, plannerContextDiagnostics, storyPaletteProjection,
+} from './generation.js';
 import { TARGETED_ARC_SYSTEM_PROMPT, TARGETED_OPERATION_INSTRUCTIONS } from './prompts.js';
 import { buildArcDiff, captureArcRevision, materialArcShape } from './proposals.js';
 import { buildAmbientPlannerContext } from '../core/ambient_prompt.js';
@@ -51,9 +54,13 @@ function arcContext(arc) {
  * Build the fixed prompt used only by targeted operations. `guidance` is the
  * one-shot note from the pre-generation dialog: when present it is used for
  * this single request in place of the saved Direction Hint, so steering one
- * run never lingers in later generations.
+ * run never lingers in later generations. `recentStory` and `chronicleContext`
+ * let the caller send context it already captured (and reported); omitted,
+ * they are read from the saved Story Planner settings.
  */
-export function buildTargetedUserPrompt(operation, arc, characterContext = {}, castPolicyContract = describeCastPolicyRequest({ workflow: 'targeted' }), { guidance = '' } = {}) {
+export function buildTargetedUserPrompt(operation, arc, characterContext = {}, castPolicyContract = describeCastPolicyRequest({ workflow: 'targeted' }), {
+    guidance = '', recentStory = collectRecentMessagesForPlan(), chronicleContext = getPlannerChronicleContext(),
+} = {}) {
     if (!TARGETED_OPERATIONS.includes(operation)) throw new Error(`Unknown targeted operation: ${operation}`);
     const blocks = [
         `Operation: ${TARGETED_OPERATION_INSTRUCTIONS[operation]}`,
@@ -61,7 +68,7 @@ export function buildTargetedUserPrompt(operation, arc, characterContext = {}, c
     ];
     const player = buildPlayerCharacterBlock();
     if (player) blocks.push(player);
-    const recent = getRecentMessagesForPlan();
+    const recent = recentStory.text;
     if (recent) blocks.push(wrapTag('recent_stable_messages', recent));
     const world = getWorldStateFactual().trim();
     if (world) blocks.push(wrapTag('factual_world_state', world));
@@ -71,8 +78,9 @@ export function buildTargetedUserPrompt(operation, arc, characterContext = {}, c
     if (calendarContext) blocks.push(wrapTag('calendar_events', calendarContext));
     const ledgerContext = getSettings().includeLedger !== false ? buildLedgerPlannerContext() : '';
     if (ledgerContext) blocks.push(wrapTag('ledger', ledgerContext));
-    const chronicle = getLatestChronicleEntry().trim();
-    if (chronicle) blocks.push(wrapTag('latest_chronicle', chronicle));
+    if (chronicleContext.text) {
+        blocks.push(wrapTag('recent_chronicle', `${plannerChronicleLead(chronicleContext.entries)}\n${chronicleContext.text}`));
+    }
     const direction = cleanText(guidance, 2000) || getDirectionHint().trim();
     if (direction) blocks.push(wrapTag('direction_hint', direction));
     const palette = storyPaletteProjection(undefined, castPolicyContract.policy);
@@ -248,13 +256,20 @@ export async function generateTargetedProposal(arcId, operation = 'develop', { g
                 tokens: Number(characterContext.tokens) || Math.ceil(String(characterContext.text || '').length / 4),
             },
         });
-        const resolved = resolveApiCall({ moduleSettings: getSettings() });
+        const settings = getSettings();
+        const resolved = resolveApiCall({ moduleSettings: settings });
+        const recentStory = collectRecentMessagesForPlan(settings);
+        const chronicleContext = getPlannerChronicleContext(settings);
+        logPlannerContext(recentStory, chronicleContext);
         const requestDiagnostics = {
             characterContextChars: Number(characterContext.chars) || String(characterContext.text || '').length,
             characterContextTokens: Number(characterContext.tokens) || Math.ceil(String(characterContext.text || '').length / 4),
             characterContextRecords: Number(characterContext.records) || 0,
+            ...plannerContextDiagnostics(recentStory, chronicleContext),
         };
-        const userContent = buildTargetedUserPrompt(operation, sourceArc, characterContext, castPolicyContract, { guidance: runGuidance });
+        const userContent = buildTargetedUserPrompt(operation, sourceArc, characterContext, castPolicyContract, {
+            guidance: runGuidance, recentStory, chronicleContext,
+        });
         recordPhase7Request('targeted', TARGETED_ARC_SYSTEM_PROMPT.length + userContent.length);
         const raw = await resolved.fetchFn({
             systemPrompt: TARGETED_ARC_SYSTEM_PROMPT,

@@ -1,3 +1,4 @@
+import { createKnowledgeWindow } from '../knowledge/input_budget.js';
 /** Review probes for the Module 3 (Knowledge) findings (docs/TODO.md §0).
  *
  * Regression coverage for the reviewed fixes. Some tests extract functions
@@ -14,7 +15,7 @@ import {
     getEvidenceFile, appendRawObservations, getCaptureCursor, updateRawObservation, deleteRawObservation, toggleCanon,
     updateConsolidated, deleteConsolidated, expandConsolidated,
     addUserOverride, updateUserOverride, deleteUserOverride,
-    clearEvidence, clearAllEvidence,
+    clearEvidence, clearAllEvidence, obsSeq, isUnseenForAuto,
 } from '../knowledge/evidence.js';
 
 beforeEach(() => {
@@ -60,6 +61,8 @@ test('capture observations and cursor are one checked evidence commit', () => {
 
 import { reconcileImportedUid } from '../knowledge/reconcile.js';
 import { validateFields, validateKnowledgeList } from '../knowledge/field_contract.js';
+import { DOSSIER_ENRICH_RESPONSE, buildRetryReminder } from '../knowledge/prompts.js';
+import { assertResponseShape, retryReasonFor } from '../knowledge/response_shape.js';
 import {
     _clearCacheForTests, hydrateBook, peekStore, readField, resetStoreCache, writeField,
 } from '../knowledge/store.js';
@@ -76,7 +79,10 @@ function load(file, start, end, context) {
 describe('Module 3 review — regression probes', () => {
     test('consolidation preserves a source promoted to canon while generation was pending', () => {
         const file = { raw: [{ id: 'obs-001', claim: 'User canon', quote: 'receipt', canon: true, ts: 1 }], consolidated: [], archivedRaw: [] };
-        const c = { getEvidenceFile: () => file, obsIdSequence: () => () => 'con-001', validCategory: x => x, touch: () => ({ ok: true }) };
+        const c = { getEvidenceFile: () => file, obsIdSequence: () => () => 'con-001', validCategory: x => x, touch: () => ({ ok: true }),
+            // obsSeq / isUnseenForAuto: the auto-consolidation watermark advance
+            // runs on every applied pass, including this zero-claim one.
+            obsSeq, isUnseenForAuto };
         load('evidence.js', 'export function applyConsolidation(', '/**\n * Update a consolidated', c);
         c.applyConsolidation('Mara', [{ claim: 'Model inference', sources: [1] }], ['obs-001']);
         expect(file.raw).toHaveLength(1);
@@ -88,7 +94,7 @@ describe('Module 3 review — regression probes', () => {
     test('enrichment preserves growth-owned personality but still allows canon updates', async () => {
         let forwarded;
         const c = { hasValidSettings: () => true, loadEntryContent: async () => 'Existing dossier',
-            stripRelationshipBlock: x => x, getRecentMessages: () => 'Recent scene',
+            stripRelationshipBlock: x => x, getRecentMessageLines: () => ['Recent scene'], createKnowledgeWindow,
             getWorldStateFactual: () => '', getLatestChronicleEntry: () => '',
             DOSSIER_ENRICH_PROMPT: '', ktFetchFromApi: async () => '{}', normaliseOutput: x => x,
             parseJsonLenient: () => ({ fields: { canon_lock: 'Replaced canon', personality: 'Replaced profile' } }),
@@ -97,6 +103,9 @@ describe('Module 3 review — regression probes', () => {
             // contract at seam S4 — the real implementation, not a pass-through
             // stub, so this probe also covers ownership surviving validation.
             validateFields, validateKnowledgeList,
+            // The real shape check too: the stubbed reply has a "fields"
+            // object, so it must pass through unchanged.
+            DOSSIER_ENRICH_RESPONSE, buildRetryReminder, assertResponseShape, retryReasonFor,
             buildUpdatedDossierContent: (text, fields) => { forwarded = fields; return text; } };
         load('lorebook.js', 'export async function runNpcEnrich(', '// ─── Dossier per-field refresh', c);
         await c.runNpcEnrich('Mara', 1);
@@ -171,15 +180,24 @@ describe('Module 3 review — regression probes', () => {
         let scope = 'A';
         let writtenScope;
         const c = { refuseIfGrowthPaused() {}, captureScope: () => scope,
+            hasValidSettings: () => true, getSettings: () => ({ contextLimit: 0 }),
+            getRawForConsolidation: () => [{ id: 'obs-001' }],
+            fitConsolidationBatch: async (_name, pool) => pool,
+            isCancellation: () => false,
             scopeStillCurrent: token => ({ ok: token === scope }), getRegistry: () => ({ Mara: { uid: 1 } }),
             consolidateEvidence: () => new Promise(resolve => { complete = resolve; }),
-            applyConsolidation: () => { writtenScope = scope; return {}; } };
+            applyConsolidation: () => { writtenScope = scope; return {}; },
+            // runConsolidation's per-NPC overlap guard (auto-consolidation).
+            state: { consolidationInFlight: new Set() } };
         load('growth.js', 'export async function runConsolidation(', '// ─── Profile regeneration', c);
         const pending = c.runConsolidation('Mara');
+        for (let i = 0; i < 10 && !complete; i++) await Promise.resolve();
         scope = 'B';
         complete({ consolidated: [], sourceIds: [] });
         await expect(pending).rejects.toThrow(/Chat changed/);
         expect(writtenScope).toBeUndefined();
+        // The finally clause releases the guard even on the failure path.
+        expect(c.state.consolidationInFlight.has('Mara')).toBe(false);
     });
 
     // NK-07 (fixed in 2.10.2): an imported UID is kept only when the entry it

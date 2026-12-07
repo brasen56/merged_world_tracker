@@ -12,6 +12,199 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > **v1.4.23** onward are written as releases happen. For commit-level detail,
 > browse `git log` or the GitHub compare links at the bottom of this file.
 
+## [2.22.0]
+
+### Added
+
+- **🗺️ Story Planner: Recent Story Window.** A new Story Planner setting
+  decides how much recent chat the planner reads. It was fixed at 30,000
+  characters (about 7.5k tokens), which at 3,300-character replies and
+  500-character user messages is only about 14 messages: roughly one scene.
+  Arcs built on one scene tend to extend that scene instead of picking up
+  threads set up earlier.
+  - **Standard** — 30,000 characters, about 7.5k tokens, up to 40 messages.
+    The default, and unchanged, so 32k-context local models are unaffected.
+  - **Extended** — 60,000 characters, about 15k tokens, up to 80 messages.
+  - **Large** — 90,000 characters, about 22k tokens, up to 120 messages.
+  - Characters are counted after trackers and other `<details>` blocks are
+    stripped, as before. The message cap grows with the window so Large is
+    not held at Standard's 40 messages.
+  - Applies to full-plan, scoped and single-arc generation. Check progress
+    keeps its own window.
+- **🗺️ Story Planner: Chronicle Entries.** The planner now reads the **2**
+  most recent Chronicle entries by default instead of only the newest, and a
+  new setting chooses 1, 2 or 3. Entries don't overlap — each summarizes the
+  messages since the one before — so every extra entry reaches an earlier
+  stretch of the story, with its open loops. Measured in test chats, a
+  regular entry runs 400–800 words (about 2,500–5,100 characters, or
+  600–1,300 tokens) and a consolidated one reached 1,821 words (11,552
+  characters, about 2,900 tokens). The same 40 messages as raw chat would
+  cost about 19k tokens.
+  - **Cost of the new default:** one more entry than before, so about
+    1,000 tokens more per request, or about 3,000 when that entry is a
+    consolidation. A request that used to total about 32,300 tokens lands
+    around 33,500–35,000; on a backend with exactly 32,768 tokens of context,
+    choose **Most recent only** for the old size.
+  - Entries go in oldest first, labelled, with a lead telling the model that
+    a later entry supersedes an earlier one. With one entry the block reads
+    exactly as before.
+  - The newest entry is always sent whole. An older entry goes in whole if
+    it is within 16,000 characters, which clears Chronicle's own 2,000-word
+    entry limit, so regular and consolidated entries both fit. One over it
+    (an unusually large merge, or a pasted manual entry) is left out with
+    everything older, and the prompt states how many were.
+  - Custom full-plan templates get the chosen entries through
+    `{{lastChronicle}}`.
+- **What each planner request carried** is now logged to the browser console
+  (`[MWT:StoryPlanner] Context — recent story: … messages, … chars (…
+  window); chronicle: … entries`) and recorded in **Diagnostics → Last
+  request** (`recentStoryWindow`, `recentStoryMessages`, `recentStoryChars`,
+  `chronicleEntries`), so Standard and Extended can be compared on the same
+  chat.
+
+### Changed
+
+- **The planner picks its "most recent" Chronicle entry by the story it
+  covers, not by when it was created.** A consolidated entry keeps its
+  earliest source's creation time but covers through its newest source, so
+  after merging entries that weren't next to each other the planner could
+  read an older entry as the latest. It now uses the same ordering World
+  State already used; that ordering moved to `core/chronicle_context.js` and
+  Chronicle reads it from there.
+- **Single-arc actions' Chronicle block is now `<recent_chronicle>`** (was
+  `<latest_chronicle>`), matching full-plan generation now that it can hold
+  more than one entry.
+
+## [2.21.0]
+
+### Added
+
+- **🧠 Knowledge inputs that fit the model — input budgeting and reviewed
+  claim merging.** One new setting, **Knowledge model context size
+  (tokens)** (Knowledge settings, beside Max Tokens), tells MWT what the
+  backend Knowledge calls use can actually read. Host testing with a
+  32k-context model measured Generate Profile trying to send about 80,000
+  tokens of evidence — which either fails, or on backends that truncate
+  from the front quietly drops the system prompt, so the "profile" that
+  comes back was never written under the profile rules. With a size set,
+  every Knowledge call is measured before it is sent, Growth's heaviest
+  calls build their input to fit and say what they left out, duplicate
+  claims can be merged after review, and the windowed Knowledge calls fit
+  their message windows too. At **0** (the default) every call sends
+  exactly what it sends today — the whole feature is opt-in, and at no
+  setting is anything ever cut silently.
+  - **The guard covers every Knowledge model call.** Input is estimated
+    first (SillyTavern's tokenizer when one is available, otherwise
+    characters ÷ 4.5), the response reserve (Max Tokens) and a 10% safety
+    margin are added, and the total is compared with the setting. Over
+    budget, the call is refused before anything is sent: *"This request is
+    about 93,061 tokens including the response reserve and safety margin;
+    the Knowledge model's context is 32,768. Nothing was sent."* The
+    settings row shows the live input allowance (context minus response
+    reserve minus margin), each call's input estimate and guard result
+    land in its Diagnostics → Log record so the estimate can be compared
+    with the backend's real `prompt_tokens`, a guard refusal is never
+    retried, and while the setting is 0 a backend error that looks like a
+    context overflow gains an advisory hint pointing at the setting.
+  - **Generate Profile, Psychoanalyze and the Personality/Voice draft
+    build their evidence to fit.** The shared evidence view gets a token
+    budget and degrades in a fixed order: sample sets shrink first, then
+    lower-priority items collapse to lean one-line receipts, then
+    lower-priority items drop. Canon is never dropped — canon alone not
+    fitting refuses the call; a 15% + 15% reservation keeps early- and
+    middle-phase evidence in the budget so the profile can still see what
+    changed; and when items were omitted the prompt itself says so and
+    tells the model not to read a missing behavior as change. The Growth
+    window states the reduction every time, e.g. *"Fitted to the Knowledge
+    model's context: 273 of 593 evidence items used. 269 items use lean
+    receipts. 107 sample sets reduced."* Draft validation still resolves
+    cited ids against the full store, so an omitted item can't fail a
+    proposal. Same store, same budget, same view — deterministic.
+  - **Consolidate and capture fit too.** A manual Consolidate whose pool
+    doesn't fit one call runs as consecutive fitted batches (lowest
+    observation id first), applies each reply as it lands, and reports
+    *"3 of 4 batches applied"* — with the known cost that observations in
+    different batches cannot be grouped into one claim. The automatic pass
+    presents at most the smaller of 150 items and what fits. First
+    capture, continuous delta, Backfill and Catch Up fit their message
+    windows up front, trimming from the end each path already trims from,
+    and each cursor is computed from the window actually sent, so a
+    trimmed capture can never skip messages for good. Catch Up's adaptive
+    halving now reacts to a budget refusal the same way it reacts to an
+    output-length error.
+  - **Merge similar claims, reviewed.** A new **Merge similar claims**
+    action beside Consolidate (disabled when no category has two claims)
+    proposes groups of consolidated claims that state the same behavior,
+    one category at a time. Each group shows the original claim texts with
+    their chronology spans, the union's distinct source-message count, and
+    the proposed wording and confidence; groups open rejected, nothing is
+    written until you accept one, and approval re-checks every group
+    against the store before a single checked commit. Claims that show a
+    behavior changing are never merged; claims you edited are excluded
+    (Growth-window claim edits now record an edit time); a claim changed
+    during the call is skipped. Merged claims keep their originals whole,
+    so **Unmerge** restores them exactly, one nesting level at a time —
+    asking first if you edited the merged claim's text — and **Expand**
+    on a merged claim returns the union of all its sources to raw. Merge
+    history survives NPC identity merges, raw deletions, backup restore
+    and id minting; damaged history is quarantined by the evidence schema
+    rather than trusted.
+  - **A consolidation reply that repeats itself no longer stores the
+    repeats.** Two replies on a long-running chat each listed their claims
+    twice and every copy was stored — the source of hundreds of measured
+    "exact duplicates". A claim repeated within one reply now keeps a
+    single copy with the extra sources folded into it; the count is
+    reported on the Consolidate result and logged as
+    `consolidation_repeats_folded`. Copies already in a store can be
+    listed with `MWT.evidence.repeatedClaims()` and previewed or removed
+    with `removeRepeatedClaims()`, and the Overview reports them as a
+    finding.
+  - **The windowed Knowledge calls fit as well.** Scan, 🔄 Update,
+    📋 Enrich, 🎯 Fields refresh, State update and relationship extraction
+    fit their recent-message window the same way: whole messages go
+    oldest-first, optional chronicle yields before world state, and the
+    parts each call exists to change (the entry, roster, scan projections,
+    refresh fields) are never dropped. Manual calls keep at least 10
+    messages; an automatic call never fits below twice its cadence, so
+    messages between runs cannot be silently skipped; and when even the
+    minimum doesn't fit, the call is refused with nothing sent. The status
+    line — and the staging card for reviewed results — states the
+    reduction, including "no new info" results, since 22 messages and 50
+    are different findings: *"Fitted to the Knowledge model's context: 22
+    of 50 messages used; chronicle left out."* A wrong-shape retry refits
+    its prompt (reminder included) and never sends more messages than the
+    first attempt; an automatic refusal toasts once per call type per chat
+    until a run of that type succeeds; and Enrich's prompt now describes
+    the entry and messages provided instead of claiming the full chat
+    history.
+  - Full contract: [docs/GROWTH_INPUT_BUDGET_SCOPE.md](docs/GROWTH_INPUT_BUDGET_SCOPE.md).
+    Automated coverage in `test/growth_input_budget.test.js`,
+    `test/growth_input_budget_settings.test.js`,
+    `test/growth_batch_budget.test.js`, `test/growth_response_shape.test.js`,
+    `test/growth_merge.test.js`, `test/growth_merge_ui.test.js`,
+    `test/consolidation_repeats.test.js`, `test/knowledge_window_budget.test.js`,
+    and `test/auto_consolidation.test.js`.
+
+## [2.20.1]
+
+### Added
+
+- **🌿 Auto-consolidate raw evidence (Knowledge, opt-in).** After any capture completes — the auto-capture cadence or the manual Capture / Backfill / Catch Up buttons — each NPC that has piled up a user-chosen number of raw observations *no consolidation pass has looked at yet* (default 100, range 10–1000) gets the same consolidation pass as the manual button, automatically, over exactly that unseen evidence: lowest ids first, ≤150 per call, and at most 3 calls per capture shared across all NPCs (round-robin).
+  - **No naive count trigger.** Uncited observations ("stayers") stay raw, and a major NPC routinely carries hundreds of them — counting them would fire a call on every capture and re-send the same stayers forever. The threshold counts only evidence above a watermark over the monotonically rising raw ids; every pass that gets an answer advances it over what it presented, so stayers can never re-arm the trigger (a manual Consolidate still shows them to the model). Repeated failures back off by requiring progressively more evidence captured since the last attempt (20 / 40 / 80, capped).
+  - **Expand sticks:** observations restored by Expand are never presented to an automatic pass again, so the next capture can't rebuild a claim you just undid.
+  - **Overlap-safe and scope-safe:** a per-NPC in-flight guard prevents manual and automatic passes from racing, automatic calls run as background work that yields to user generations, and a chat switch discards the scan quietly. An open Growth window is refreshed only when nothing in it would be lost (no action running, no Psychoanalyze portrait showing); otherwise its counts update and it says the list is out of date.
+  - **Backlog management only:** the consolidated and archived tiers keep growing unbounded, profiles and dossier lines are never touched automatically, uncited observations stay raw, and nothing is ever deleted (Expand still undoes any claim). Manual Consolidate is unchanged (whole pool, one call), except that a reply missing its `consolidated` list is now reported as a failure instead of a silent "+0 claims". Full contract: [docs/GROWTH_AUTO_CONSOLIDATION_SCOPE.md](docs/GROWTH_AUTO_CONSOLIDATION_SCOPE.md).
+
+### Fixed
+
+- **Knowledge no longer reads a wrongly shaped reply as "nothing new".** Some local models, late in a long chat, answer with valid JSON under keys of their own (`personal_habits`, `behavioral_traits`, …) instead of the ones asked for (reported on GitHub with a Gemma roleplay fine-tune). The NPC scan, 🔄 Update, 📋 Enrich, 🎯 Fields refresh and relationship extraction treated that as "No new info" — no retry, no warning. Now:
+  - every Knowledge request ends by restating the reply's top-level keys, so the format is right next to the end of the prompt instead of 50 messages above it;
+  - a reply with none of the expected keys (or a bare `null` or list) is retried once, and the retry tells the model what was wrong — e.g. *used the top-level keys "personal_habits" … instead of "fields" and "new_knowledge"*. The scan retry used to resend the identical prompt;
+  - each rejected reply is logged in Diagnostics → Log as `response_shape_rejected` (which call, which attempt, up to 5 of the invented key names), so a drifting model shows up even when its retry succeeds;
+  - a 🎯 Fields reply that drops the `"fields"` wrapper (`{"agenda": "…"}`) is used as is (logged as `response_shape_repaired`) instead of being discarded;
+  - an empty `{}` still counts as "nothing new" for scans, updates and relationships. After two wrong replies the error says the model "did not return the expected JSON" rather than "valid JSON".
+- **🌱 Growth capture no longer skips messages on a wrongly shaped reply.** Continuous capture, ILS backfill and a first capture moved their cursor forward even when the reply had no `observations` list, so those messages were never read again — and 🌱 Catch Up, which keeps going while the cursor moves, could walk a whole history that way and record nothing. Each request now ends with the same kind of format reminder, and a reply without an `observations` list (including `{}`) stops before anything is saved: the cursor stays put, the failure is reported (the capture toast, Catch Up's error list, and `response_shape_rejected` in Diagnostics), and the next capture reads the same messages again. A real empty list still advances as before.
+
 ## [2.20.0]
 
 ### Added

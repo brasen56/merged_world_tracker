@@ -5,9 +5,9 @@
  */
 
 import {
-    getChat,
+    getChat, getChatMeta,
     resolveApiCall, normaliseOutput, notify,
-    getWorldStateFactual, getLatestChronicleEntry,
+    getWorldStateFactual,
     stripNonNarrative, getStableHistoryEnd,
     captureScope, assertSameScope, isCancellation,
     captureRevision, sameRevision,
@@ -17,7 +17,8 @@ import {
 } from '../core/index.js';
 
 import { ESCALATION_GUIDANCE, STORY_PLAN_SYSTEM_PROMPT, STORY_PLAN_USER_PROMPT, buildStoryPlanSystemPrompt } from './prompts.js';
-import { getSettings, hasValidSettings } from './settings.js';
+import { getSettings, hasValidSettings, getRecentStoryWindow, getChronicleEntryCount } from './settings.js';
+import { buildChroniclePlannerContext, CHRONICLE_METADATA_KEY } from '../core/chronicle_context.js';
 // Part 6 (§7.4) pause guard. Direct import (not the barrel) so the REAL
 // pause singleton is read even under the test barrel→stub alias.
 import { isStorePausedForCurrentScope } from '../core/schema_status.js';
@@ -37,15 +38,23 @@ import { buildLedgerPlannerContext } from '../core/ledger_context.js';
 
 // ─── Message scan helper ─────────────────────────────────────────────────────
 
-export function getRecentMessagesForPlan() {
+/**
+ * The recent stable story the planner reads, newest messages first until the
+ * saved window (Settings → Recent Story Window) is full, returned in story
+ * order. Trackers and other non-narrative blocks are stripped before counting.
+ *
+ * @param {object} [settings] a captured settings snapshot
+ * @returns {{ text: string, messages: number, chars: number, window: string }}
+ */
+export function collectRecentMessagesForPlan(settings = getSettings()) {
+    const storyWindow = getRecentStoryWindow(settings);
+    const empty = { text: '', messages: 0, chars: 0, window: storyWindow.key };
     const chat = getChat();
-    if (!chat || !chat.length) return '';
-    const max = 40;
+    if (!chat || !chat.length) return empty;
     const end = getStableHistoryEnd(chat);
-    const slice = chat.slice(Math.max(0, end - max), end);
+    const slice = chat.slice(Math.max(0, end - storyWindow.messages), end);
     const lines = [];
     let total = 0;
-    const maxChars = 30000;
     for (let i = slice.length - 1; i >= 0; i--) {
         const msg = slice[i];
         if (msg?.is_system) continue;
@@ -53,11 +62,54 @@ export function getRecentMessagesForPlan() {
         const text = stripNonNarrative(String(msg?.mes || '').trim());
         if (!text) continue;
         const line = `${name}: ${text}`;
-        if (total + line.length > maxChars) break;
+        if (total + line.length > storyWindow.chars) break;
         lines.push(line);
         total += line.length + 1;
     }
-    return lines.reverse().join('\n');
+    const text = lines.reverse().join('\n');
+    return { text, messages: lines.length, chars: text.length, window: storyWindow.key };
+}
+
+export function getRecentMessagesForPlan(settings = getSettings()) {
+    return collectRecentMessagesForPlan(settings).text;
+}
+
+/**
+ * The planner's Chronicle context: the newest Chronicle entries, as many as
+ * Settings → Chronicle Entries asks for, oldest first and ordered by the stretch
+ * of story each covers (core/chronicle_context.js).
+ *
+ * @param {object} [settings] a captured settings snapshot
+ * @returns {{ text: string, entries: number, omitted: number }}
+ */
+export function getPlannerChronicleContext(settings = getSettings()) {
+    return buildChroniclePlannerContext(getChatMeta()?.[CHRONICLE_METADATA_KEY], getChronicleEntryCount(settings));
+}
+
+/**
+ * Scalar request diagnostics for the two size settings, shown in the
+ * Diagnostics panel's Last Request view, so a Standard vs Extended comparison
+ * can see what each request actually carried.
+ */
+export function plannerContextDiagnostics(recentStory, chronicleContext) {
+    return {
+        recentStoryWindow: recentStory.window,
+        recentStoryMessages: recentStory.messages,
+        recentStoryChars: recentStory.chars,
+        chronicleEntries: chronicleContext.entries,
+    };
+}
+
+export function logPlannerContext(recentStory, chronicleContext) {
+    const omitted = chronicleContext.omitted ? ` (${chronicleContext.omitted} older left out: an entry over the length limit)` : '';
+    console.log(`[MWT:StoryPlanner] Context — recent story: ${recentStory.messages} messages, ${recentStory.chars} chars (${recentStory.window} window); chronicle: ${chronicleContext.entries} entr${chronicleContext.entries === 1 ? 'y' : 'ies'}${omitted}`);
+}
+
+/** The instruction line that opens the planner's Chronicle block. */
+export function plannerChronicleLead(entries) {
+    return entries > 1
+        ? '[The most recent chronicle summaries, oldest first. Each covers a different stretch of the story, and together they reach further back than the recent messages. Use them for longer-range continuity: setups still waiting to pay off, relationship shifts, and open loops. A later entry supersedes an earlier one: a loop opened in one entry may be closed in a later one.]'
+        : '[The most recent chronicle summary of events so far. Use it for longer-range continuity than the recent messages alone provide.]';
 }
 
 /**
@@ -348,10 +400,9 @@ export function buildUserPrompt(recentText, reminderReason = '', requestContext 
             '[The current tracked state of the story. Ground your arcs in these threads, pressures, and character states.]\n' + ws)
         : '';
 
-    const chron = getLatestChronicleEntry().trim();
-    const chronBlock = chron
-        ? wrapTag('recent_chronicle',
-            '[The most recent chronicle summary of events so far. Use it for longer-range continuity than the recent messages alone provide.]\n' + chron)
+    const chronicle = requestContext.chronicleContext || getPlannerChronicleContext(settings);
+    const chronBlock = chronicle.text
+        ? wrapTag('recent_chronicle', plannerChronicleLead(chronicle.entries) + '\n' + chronicle.text)
         : '';
 
     // User steering — free-text nudge ("more political intrigue", "ease off the
@@ -860,10 +911,14 @@ export async function generatePlan(isAuto = false, requestSpec = null, { reviewO
         const chat = getChat();
         if (!chat || chat.length === 0) return null;
 
-        const recent = getRecentMessagesForPlan();
+        const recentStory = collectRecentMessagesForPlan(settingsSnapshot);
+        const recent = recentStory.text;
         if (!recent || recent.length < 100) {
             throw new Error('Not enough chat history to generate a plan.');
         }
+        // Captured with the recent story so a retry sends the same context.
+        const chronicleContext = getPlannerChronicleContext(settingsSnapshot);
+        logPlannerContext(recentStory, chronicleContext);
 
         const systemPrompt = buildSystemPrompt(request, settingsSnapshot);
         // A custom system prompt may define its own format, so only enforce the
@@ -914,12 +969,13 @@ export async function generatePlan(isAuto = false, requestSpec = null, { reviewO
             characterContextChars: Number(characterContext.chars) || String(characterContext.text || '').length,
             characterContextTokens: Number(characterContext.tokens) || Math.ceil(String(characterContext.text || '').length / 4),
             characterContextRecords: Number(characterContext.records) || 0,
+            ...plannerContextDiagnostics(recentStory, chronicleContext),
         };
         const firstUserContent = buildUserPrompt(recent, '', {
             capturedArcs, handles: requestHandles,
             continuityArcs, characterContext, requestSpec: request, subjectCandidates, castPolicyContract,
             authorContextText: authorContext?.text,
-            settings: settingsSnapshot, palette: paletteSnapshot,
+            settings: settingsSnapshot, palette: paletteSnapshot, chronicleContext,
         });
         recordPhase7Request(request ? 'scoped' : 'full', systemPrompt.length + firstUserContent.length);
         let result = await resolved.fetchFn({
@@ -942,7 +998,7 @@ export async function generatePlan(isAuto = false, requestSpec = null, { reviewO
                 capturedArcs, handles: requestHandles,
                 continuityArcs, characterContext, requestSpec: request, subjectCandidates, castPolicyContract,
                 authorContextText: authorContext?.text,
-                settings: settingsSnapshot, palette: paletteSnapshot,
+                settings: settingsSnapshot, palette: paletteSnapshot, chronicleContext,
             });
             recordPhase7Request(request ? 'scoped' : 'full', systemPrompt.length + retryUserContent.length);
             result = await resolved2.fetchFn({
