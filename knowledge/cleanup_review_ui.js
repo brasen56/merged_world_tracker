@@ -631,7 +631,15 @@ function openReviewModalShell(name, { capture, eligibility }) {
         const fallbackBlock = fallbacks.length ? `
             <div class="kt-condense-fallbacks">
                 <p>⚠ ${fmt(fallbacks.length)} proposed change${fallbacks.length !== 1 ? 's' : ''} could not be used, so the original lines were kept as written:</p>
-                <ul>${fallbacks.map(f => `<li>Line${f.lines.length !== 1 ? 's' : ''} ${escapeHtml(formatLineNumbers(f.lines))}: the proposed text ${escapeHtml(f.reason)}.</li>`).join('')}</ul>
+                <ul>${fallbacks.map(f => {
+        const compact = formatLineNumbers(f.lines);
+        const full = formatLineNumbers(f.lines, { maxRanges: Infinity });
+        return `<li>Line${f.lines.length !== 1 ? 's' : ''} ${escapeHtml(compact)}: the proposed text ${escapeHtml(f.reason)}.${compact !== full ? `
+                    <details class="kt-condense-fallback-sources">
+                        <summary>Show all ${fmt(f.lines.length)} source lines</summary>
+                        <p class="kt-condense-fallback-lines">Lines ${escapeHtml(full)}</p>
+                    </details>` : ''}</li>`;
+    }).join('')}</ul>
             </div>` : '';
 
         const reviewHtml = `

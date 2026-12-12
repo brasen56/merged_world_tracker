@@ -12,10 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > **v1.4.23** onward are written as releases happen. For commit-level detail,
 > browse `git log` or the GitHub compare links at the bottom of this file.
 
-## [Unreleased]
+## [2.22.1]
 
 ### Fixed
 
+- **🧹 Condense refuses ambiguous relationship delimiters before sending.**
+  Exact managed relationship start/end markers inside ledger items now make
+  the entry ineligible, preventing a partial rewrite from changing which span
+  a later relationship sync removes. Other unchanged legacy text remains allowed.
+- **🧹 Condense distinguishes malformed JSON from the wrong response shape.**
+  Valid JSON arrays, nulls, and scalars now receive a format-specific retry and
+  refusal instead of being described as incomplete JSON.
+- **🧹 Condense fallback notices expose every affected source line.** Long,
+  scattered lists retain their compact summary and offer an expandable full list.
 - **🧹 Condense no longer throws away a whole proposal over one bad merge**
   (reported on GitHub: one merge 15 characters over the limit discarded a
   17-record proposal and cost a second request).

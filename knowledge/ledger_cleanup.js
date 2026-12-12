@@ -13,6 +13,7 @@
  */
 
 import { structuralRejection, LEDGER_RECORD_MAX_CHARS } from './field_contract.js';
+import { RELATIONSHIP_BLOCK_START, RELATIONSHIP_BLOCK_END } from './state.js';
 
 export const LEDGER_PROPOSAL_VERSION = 1;
 const fail = (reason) => ({ ok: false, reason });
@@ -47,6 +48,14 @@ export function parseLedger(content) {
         else items.push({ ...line, lineNumber: i + 1 });
     }
     if (suspectLines.length) return { ...fail(`Item-shaped lines after the ledger terminator are ambiguous (lines ${suspectLines.join(', ')}).`), suspectLines };
+    // Relationship sync searches for these exact delimiters anywhere in the
+    // entry. Rewriting only one copied delimiter can change which span it owns.
+    const markerLines = items.filter(item => item.text.includes(RELATIONSHIP_BLOCK_START)
+        || item.text.includes(RELATIONSHIP_BLOCK_END)).map(item => item.lineNumber);
+    if (markerLines.length) return {
+        ...fail(`Ledger items containing managed relationship delimiters are ambiguous (lines ${markerLines.join(', ')}).`),
+        suspectLines: markerLines,
+    };
     const placeholders = items.filter(item => item.text.trim() === '- (no entries yet)');
     if (placeholders.length && items.length !== 1) return fail('An empty-ledger placeholder mixed with records is ambiguous.');
     const empty = items.length === 0 || placeholders.length > 0;
@@ -83,16 +92,16 @@ export function captureLedgerReview(content, reviewId) {
 
 /** Strict JSON only. The sole wrapper normalization is ONE whole JSON fence. */
 export function parseLedgerProposal(text) {
-    if (typeof text !== 'string') return fail('Cleanup output must be JSON text.');
+    if (typeof text !== 'string') return { ...fail('Cleanup output must be JSON text.'), code: 'invalid-shape' };
     let json = text.trim();
     const fence = /^```(?:json)?\r?\n([\s\S]*?)\r?\n```$/i.exec(json);
     if (fence) json = fence[1];
     try {
         const proposal = JSON.parse(json);
-        if (!object(proposal)) return fail('Cleanup output must be a JSON object.');
+        if (!object(proposal)) return { ...fail('Cleanup output must be a JSON object.'), code: 'invalid-shape' };
         return { ok: true, proposal };
     } catch (_err) {
-        return fail('Cleanup output is not complete strict JSON; no repair was attempted.');
+        return { ...fail('Cleanup output is not complete strict JSON; no repair was attempted.'), code: 'invalid-json' };
     }
 }
 
@@ -182,7 +191,7 @@ function ledgerTextIssue(text) {
 /**
  * One source kept exactly as stored. The text checks do not apply to it: the
  * line is already in the entry and is written back byte for byte, however long
- * or odd it is. So "keep every line" is always a valid proposal.
+ * or odd it is. For an eligible ledger, "keep every line" is always valid.
  */
 const keepsOriginalText = (sources, text) => sources.length === 1 && lineText(sources[0]) === text;
 

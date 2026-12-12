@@ -56,9 +56,25 @@ describe('D6 boundary parsing and exact patching', () => {
         expect(ledgerSpan('no heading')).toBeNull();
         expect(parseLedger('Knowledge Ledger:\n- a\nprose\n- b')).toMatchObject({ ok: false, suspectLines: [4] });
     });
+    test.each(['<!-- mwt:relationships:start -->', '<!-- mwt:relationships:end -->'])('refuses an actual managed delimiter inside a ledger item: %s', marker => {
+        const document = `Knowledge Ledger:\n- copied ${marker}\n- knows code 7314\n\n<!-- mwt:relationships:start -->\nFriend of Sam\n<!-- mwt:relationships:end -->`;
+        expect(parseLedger(document)).toMatchObject({ ok: false, suspectLines: [2], reason: expect.stringContaining('managed relationship') });
+        expect(ledgerSpan(document)).toBeNull();
+        expect(() => captureLedgerReview(document, 'ambiguous')).toThrow(/managed relationship/);
+    });
+    test('reports every embedded delimiter in the copied-block regression', () => {
+        const document = 'Knowledge Ledger:\n- A copied <!-- mwt:relationships:start -->\n- B copied <!-- mwt:relationships:end -->\n- C knows code 7314\n\n<!-- mwt:relationships:start -->\nFriend of Sam\n<!-- mwt:relationships:end -->';
+        expect(parseLedger(document)).toMatchObject({ ok: false, suspectLines: [2, 3] });
+    });
 });
 
 describe('strict cleanup JSON and complete source ownership', () => {
+    test.each(['[]', 'null', '["first","second"]', '42', 'true', '"text"', '```json\n[]\n```'])('valid non-object JSON has a shape failure code: %s', text => {
+        expect(parseLedgerProposal(text)).toMatchObject({ ok: false, code: 'invalid-shape' });
+    });
+    test('malformed JSON has a syntax failure code', () => {
+        expect(parseLedgerProposal('{"version":2,')).toMatchObject({ ok: false, code: 'invalid-json' });
+    });
     test('only complete JSON or a whole JSON fence is normalized', () => {
         const json = JSON.stringify(merge());
         expect(parseLedgerProposal(json).ok).toBe(true);
@@ -207,12 +223,10 @@ describe('edited warnings and final commit adapter', () => {
         proposal.records[0].text = 'y'.repeat(968);
         expect(validateLedgerProposal(review, proposal).ok).toBe(true);
     });
-    // Restoring originals is only a safe fallback if an untouched line always
-    // validates. These used to make even a perfect keep-all answer fail.
+    // Eligible legacy text must still allow a perfect keep-all answer.
     test.each([
         'Ezra read the [Dossier] folder via document — Day 3',
         'the page was titled Knowledge Ledger: volume two via document — Day 3',
-        'a note with <!-- mwt:relationships:start --> in it via document — Day 3',
         '- a hand-typed second bullet',
         'a \u2028 separator pasted from a web page',
         ' ',

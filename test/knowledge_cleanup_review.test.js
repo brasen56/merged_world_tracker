@@ -256,6 +256,21 @@ describe('explicit invocation and disclosure', () => {
         expect(body().querySelector('.kt-condense-consent-box')).toBeNull();
         expect(entry7().content).toContain('(no entries yet)');
     });
+    test('embedded relationship delimiters refuse eligibility before any model request', async () => {
+        useGoodApi();
+        const content = ORIGINAL.replace('smugglers use the north wharf', 'copied <!-- mwt:relationships:start -->')
+            + '\n\n<!-- mwt:relationships:start -->\nFriend of Sam\n<!-- mwt:relationships:end -->';
+        await openReview({ npcContent: content });
+        expect(body().querySelector('.kt-condense-explain-reason').textContent).toContain('managed relationship');
+        expect(body().querySelector('.kt-condense-consent-box')).toBeNull();
+        const { capture, eligibility } = await prepareLedgerCleanup({ name: NPC, uid: 7 });
+        expect(eligibility.ok).toBe(false);
+        expect(estimateLedgerCleanup(capture)).toBeNull();
+        await expect(requestLedgerProposal({ capture })).rejects.toThrow(/managed relationship/);
+        expect(apiRequests).toHaveLength(0);
+        expect(entry7().content).toBe(content);
+        expect(wiFake.saveCalls).toBe(0);
+    });
 
     test('the disclosure names the resolved model, payload scope, sizes, and allowance', async () => {
         useGoodApi();
@@ -393,6 +408,17 @@ describe('the model request', () => {
         useGoodApi();
         body().querySelector('.kt-condense-generate').click();
         await vi.waitFor(() => expect(body().querySelector('.kt-condense-records')).toBeTruthy());
+    });
+    test.each(['[]', 'null', '["first","second"]'])('non-object JSON never previews or claims incomplete output after both attempts: %s', async json => {
+        setFakeApi(request => { apiRequests.push(request); return json; });
+        await openReview();
+        body().querySelector('.kt-condense-consent-box').click();
+        body().querySelector('.kt-condense-generate').click();
+        await vi.waitFor(() => expect(statusText()).toContain('does not match the required format'));
+        expect(statusText()).not.toContain('incomplete');
+        expect(apiRequests).toHaveLength(2);
+        expect(body().querySelector('.kt-condense-records')).toBeNull();
+        expect(entry7().content).toBe(ORIGINAL);
     });
 
     test('cancel returns to the disclosure without a proposal and without touching the entry', async () => {
@@ -813,6 +839,8 @@ describe('what a retry tells the model and the user', () => {
         ['a transport error: nothing to correct', boom({}), null, 'the first request failed'],
         ['a cut-off response', boom({ _isLengthError: true }), 'cut off at the output limit', 'cut off at the output limit'],
         ['broken JSON', () => '{"version":2,', 'it was not complete strict JSON', 'was not complete JSON'],
+        ...['[]', 'null', '["first","second"]', '42', 'true', '"text"'].map(json =>
+            [`non-object JSON: ${json}`, () => json, 'did not match the OUTPUT FORMAT', 'did not match the required format']),
         ['one missing line', reply({ keep: [1, 3] }), 'it left out 1 source number: 2.', '1 source line was missing from the first response'],
         ['several missing lines', reply({ keep: [1] }), 'it left out 2 source numbers: 2–3.', '2 source lines were missing from the first response'],
         ['a repeated line', reply({ keep: [1, 2, 3], changed: [{ s: [3], t: 'again' }] }), 'it listed source number 3 more than once', 'used source line 3 more than once'],
@@ -854,6 +882,7 @@ describe('what a retry tells the model and the user', () => {
         expect(formatLineNumbers([184, 3, 182, 183, 181, 190])).toBe('3, 181–184, 190');
         const scattered = formatLineNumbers(Array.from({ length: 60 }, (_, i) => i * 2 + 1));
         expect(scattered).toMatch(/^1, 3, 5, .*39, and more$/);
+        expect(formatLineNumbers([5, 1, 3], { maxRanges: Infinity })).toBe('1, 3, 5');
     });
 });
 
@@ -1464,6 +1493,28 @@ describe('retries and kept originals in the modal', () => {
         });
     };
     const notice = () => body().querySelector('.kt-condense-fallbacks');
+
+    test('a scattered fallback exposes every affected line in an expandable list', async () => {
+        const lines = Array.from({ length: 25 }, (_, i) => i * 2 + 1);
+        proposalApi(numbers => ({
+            keep: numbers.filter(n => !lines.includes(n) && n !== 2),
+            changed: [{ s: lines, t: 'x'.repeat(1200) }, { s: [2], t: 'manifest 1001 via document — Day 2' }],
+        }));
+        await openReview({ npcContent: longLedgerContent(50) });
+        await consentAndGenerate();
+        expect(apiRequests).toHaveLength(1);
+        expect(notice().textContent).toContain('39, and more');
+        const details = notice().querySelector('details');
+        expect(details).toBeTruthy();
+        expect(details.open).toBe(false);
+        expect(details.querySelector('summary').textContent).toContain('all 25 source lines');
+        details.open = true;
+        expect(details.querySelector('.kt-condense-fallback-lines').textContent).toBe(`Lines ${lines.join(', ')}`);
+        expect(details.textContent).not.toContain('and more');
+        body().querySelector('.kt-condense-draft-export-review').click();
+        expect(getFakeDownloadJsonCalls().at(-1).data.review.fallbacks[0].lines).toEqual(lines);
+        expect(entry7().content).toBe(longLedgerContent(50));
+    });
 
     test('the status bar explains the second request while it runs and after it succeeds', async () => {
         let finish;

@@ -352,16 +352,16 @@ export function estimateLedgerCleanup(capture) {
 
 const RANGE_LIMIT = 20;
 
-/** Line numbers with runs collapsed: [3, 181, 182, 183] → "3, 181–183". */
-export function formatLineNumbers(numbers) {
+/** Line numbers with runs collapsed; retries are capped, full UI lists opt out. */
+export function formatLineNumbers(numbers, { maxRanges = RANGE_LIMIT } = {}) {
     const runs = [];
     for (const n of [...numbers].sort((a, b) => a - b)) {
         const last = runs.at(-1);
         if (last && n === last[1] + 1) last[1] = n;
         else runs.push([n, n]);
     }
-    const shown = runs.slice(0, RANGE_LIMIT).map(([from, to]) => (from === to ? `${from}` : `${from}–${to}`));
-    return shown.join(', ') + (runs.length > RANGE_LIMIT ? ', and more' : '');
+    const shown = runs.slice(0, maxRanges).map(([from, to]) => (from === to ? `${from}` : `${from}–${to}`));
+    return shown.join(', ') + (runs.length > maxRanges ? ', and more' : '');
 }
 
 /**
@@ -484,10 +484,12 @@ export async function requestLedgerProposal({ capture, signal, onRetry } = {}) {
         }
         const parsed = parseLedgerProposal(raw);
         if (!parsed.ok) {
-            rejection = REJECTED_JSON;
+            rejection = parsed.code === 'invalid-json' ? REJECTED_JSON : REJECTED_FORMAT;
             console.warn(`[MWT:Knowledge] ledger cleanup strict parse refused the output (attempt ${attempt}): ${parsed.reason}`);
             if (attempt < 2) continue;
-            throw new Error(`${parsed.reason} No preview is shown for incomplete output.`);
+            throw new Error(`${parsed.reason} ${parsed.code === 'invalid-json'
+                ? 'No preview is shown for incomplete output.'
+                : 'No preview is shown for output that does not match the required format.'}`);
         }
         // The keep-list wire form back to a full-id Phase 2 proposal first; an
         // untranslatable response is a validation failure like any other
