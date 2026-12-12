@@ -34,6 +34,7 @@ import {
     estimateLedgerCleanup,
     cleanupModelDisclosure,
     requestLedgerProposal,
+    formatLineNumbers,
     saveCleanupDraft,
     getCleanupDraft,
     stashPreviousCleanupDraft,
@@ -419,7 +420,11 @@ function openReviewModalShell(name, { capture, eligibility }) {
                 capture = prepared.capture;
                 session.capture = capture;
             }
-            const result = await requestLedgerProposal({ capture, signal: session.controller.signal });
+            const result = await requestLedgerProposal({
+                capture,
+                signal: session.controller.signal,
+                onRetry: ({ reason }) => setStatus(modal, `Retrying (request 2 of 2) — ${reason}.`, 'info'),
+            });
             if (!scopeStillCurrent(session.scope).ok || !modal.isConnected) { modal._closeModal?.(); return; }
             // Keep the active draft intact through cancellation/error. Only a
             // successfully generated replacement demotes it to export-only —
@@ -432,7 +437,8 @@ function openReviewModalShell(name, { capture, eligibility }) {
             saveCleanupDraft(capture, { review: session.review, proposal: session.proposal, decisions: session.decisions });
             session.confirming = false;
             renderReview();
-            setStatus(modal, `Proposal ready: ${result.review.sources.length} sources → ${result.proposal.records.length} records. Nothing changes until you apply it.`, 'success');
+            const retried = result.retryReason ? ` after 2 requests (${result.retryReason})` : '';
+            setStatus(modal, `Proposal ready${retried}: ${result.review.sources.length} sources → ${result.proposal.records.length} records. Nothing changes until you apply it.`, 'success');
         } catch (err) {
             if (!scopeStillCurrent(session.scope).ok || !modal.isConnected) { modal._closeModal?.(); return; }
             if (isCancellation(err)) {
@@ -619,6 +625,15 @@ function openReviewModalShell(name, { capture, eligibility }) {
                 </div>
             </section>` : '';
 
+        // Changes the model proposed but that could not be stored. Part of the
+        // review, not the status bar: the next edit replaces that line.
+        const fallbacks = session.review.fallbacks || [];
+        const fallbackBlock = fallbacks.length ? `
+            <div class="kt-condense-fallbacks">
+                <p>⚠ ${fmt(fallbacks.length)} proposed change${fallbacks.length !== 1 ? 's' : ''} could not be used, so the original lines were kept as written:</p>
+                <ul>${fallbacks.map(f => `<li>Line${f.lines.length !== 1 ? 's' : ''} ${escapeHtml(formatLineNumbers(f.lines))}: the proposed text ${escapeHtml(f.reason)}.</li>`).join('')}</ul>
+            </div>` : '';
+
         const reviewHtml = `
             <div class="kt-condense-summary">
                 <div class="kt-condense-counts"><strong>${fmt(session.review.sources.length)} sources → ${fmt(session.proposal.records.length)} records</strong> · ${fmt(changed.length)} changed, ${fmt(kept.length)} kept as written${model.removalCount ? ` (${fmt(model.removalCount)} removed by you)` : ''}</div>
@@ -630,6 +645,7 @@ function openReviewModalShell(name, { capture, eligibility }) {
                 ${model.valid && !model.changed ? '<div class="kt-condense-summary-warnings">The current decisions reproduce the original ledger exactly — there is nothing to apply.</div>' : ''}
                 ${!model.valid ? `<div class="kt-condense-summary-warnings kt-condense-summary-warnings--error">The current draft does not validate: ${escapeHtml(model.patch.reason || 'unknown reason')}</div>` : ''}
             </div>
+            ${fallbackBlock}
             ${session.proposal.notes ? `<p class="kt-condense-model-notes">Model notes: ${escapeHtml(session.proposal.notes)}</p>` : ''}
             ${diffBlock}
             <div class="kt-condense-records">${recordSections}</div>

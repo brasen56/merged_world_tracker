@@ -35,9 +35,11 @@ import {
     prepareLedgerCleanup, saveCleanupDraft, getCleanupDraft, clearCleanupDraft, requestLedgerProposal,
     restoreReviewedLedgerCleanup, PREVIOUS_DRAFT_LIMIT, _resetCleanupDraftsForTests,
     buildLedgerCleanupUserContent, minimumProposalEnvelope, estimateCleanupRequest, estimateLedgerCleanup,
-    checkCleanupBudget, expandKeepListProposal, CLEANUP_WIRE_VERSION,
+    checkCleanupBudget, expandKeepListProposal, formatLineNumbers, CLEANUP_WIRE_VERSION,
 } from '../knowledge/cleanup_review.js';
 import { captureLedgerReview, validateLedgerProposal, originalLedgerProposal, patchLedgerProposal } from '../knowledge/ledger_cleanup.js';
+import { LEDGER_ITEM_LIMITS, LEDGER_RECORD_MAX_CHARS } from '../knowledge/field_contract.js';
+import { formatMajorEntry } from '../knowledge/lorebook.js';
 import { estimateTokens } from '../core/context.js';
 import { buildBackupEnvelope } from '../backup/data.js';
 
@@ -344,6 +346,9 @@ describe('the model request', () => {
         expect(LEDGER_CLEANUP_PROMPT).toContain('Never rewrite a line for a smaller saving or just to tidy its wording');
         expect(LEDGER_CLEANUP_PROMPT).toContain('Keep the date part exactly as written');
         expect(LEDGER_CLEANUP_PROMPT).toContain('"via told by Ezra"');
+        // Over the limit, the way out is fewer lines per record, not fewer facts.
+        expect(LEDGER_CLEANUP_PROMPT).toContain('at most 800 characters');
+        expect(LEDGER_CLEANUP_PROMPT).toContain('use smaller groups or keep the lines separate');
         // The old rule that blocked single-line shortening is gone.
         expect(LEDGER_CLEANUP_PROMPT).not.toContain('Keep lines verbatim by default');
         expect(LEDGER_CLEANUP_PROMPT).not.toContain('only for a line that must be reworded');
@@ -560,7 +565,6 @@ describe('the keep-list response wire format', () => {
         ['an empty "s"', numbers => ({ keep: numbers, changed: [{ s: [], t: 'orphan text' }] }), 'non-empty "s" array'],
         ['a non-array pruning list', numbers => ({ keep: numbers, pruningSuggestions: {} }), '"pruningSuggestions" must be an array'],
         ['a stale review id', numbers => ({ reviewId: 'lr-stale', keep: numbers }), 'stale review ID'],
-        ['multiline record text', () => ({ keep: [3], changed: [{ s: [1, 2], t: 'line one\nline two' }] }), 'multiline/structural text'],
         ['a missing record text', () => ({ keep: [3], changed: [{ s: [1, 2] }] }), 'Malformed record'],
         ['a non-string record note', () => ({ keep: [3], changed: [{ s: [1, 2], t: 'merged', n: 5 }] }), 'Malformed record'],
         ['a non-string overall note', numbers => ({ keep: numbers, notes: null }), 'Invalid proposal schema'],
@@ -725,6 +729,131 @@ describe('the keep-list response wire format', () => {
         // An allowance that covers a full rewrite has nothing to warn about.
         const roomy = checkCleanupBudget({ ...estimate, outputAllowance: estimate.rewriteAllOutputTokens });
         expect(roomy.warnings.join('\n')).not.toContain('merges or rewrites');
+    });
+});
+
+describe('one unusable record does not discard the proposal', () => {
+    const tooLong = length => 'x'.repeat(length);
+
+    test('the record limit is the longest line a scan can store', () => {
+        const part = key => key[0].repeat(LEDGER_ITEM_LIMITS[key]);
+        const entry = formatMajorEntry({ name: NPC, initial_knowledge: [{ fact: part('fact'), source: part('source'), date: part('date') }] });
+        expect(entry.split('\n').at(-1).slice(2)).toHaveLength(LEDGER_RECORD_MAX_CHARS);
+    });
+
+    test('the reported response passes whole: 233 lines, 17 records, one merge of 815 characters', async () => {
+        // 16 merges cover 43 lines, plus 181-184 at 15 over the old bound.
+        const merges = Array.from({ length: 16 }, (_, i) => (i < 11 ? [i * 3 + 1, i * 3 + 2, i * 3 + 3] : [i * 2 + 12, i * 2 + 13]));
+        const taken = new Set([...merges.flat(), 181, 182, 183, 184]);
+        expect(taken.size).toBe(47);
+        proposalApi(numbers => ({
+            keep: numbers.filter(n => !taken.has(n)),
+            changed: [...merges.map(s => ({ s, t: `merged ${s.join(' ')}` })), { s: [181, 182, 183, 184], t: tooLong(815) }],
+        }));
+        const result = await requestFor(longLedgerContent(233));
+        expect(apiRequests).toHaveLength(1);
+        expect(result.retryReason).toBeNull();
+        expect(result.review.fallbacks).toEqual([]);
+        expect(result.proposal.records.filter(record => record.id.startsWith('r'))).toHaveLength(17);
+    });
+
+    test('a record over the limit goes back to its originals; the rest is kept for one request', async () => {
+        const content = longLedgerContent(12);
+        proposalApi(() => ({
+            keep: [2, 3, 4, 8, 9, 10, 11, 12],
+            changed: [{ s: [1, 7], t: tooLong(1012) }, { s: [5, 6], t: 'manifests 1004 and 1005 via document — Days 5-6' }],
+            pruningSuggestions: [{ s: [7], r: 'duplicates source 1' }],
+        }));
+        const onRetry = vi.fn();
+        seedBook({ npcContent: content });
+        const { capture } = await prepareLedgerCleanup({ name: NPC, uid: 7 });
+        const { review, proposal, retryReason } = await requestLedgerProposal({ capture, onRetry });
+        expect(apiRequests).toHaveLength(1);
+        expect(onRetry).not.toHaveBeenCalled();
+        expect(retryReason).toBeNull();
+        expect(review.fallbacks).toEqual([{ lines: [1, 7], reason: 'is 1012 characters (maximum 968)', length: 1012 }]);
+        expect(proposal.pruningSuggestions).toHaveLength(1);
+        const lines = content.split('\n');
+        const first = lines.findIndex(line => line.startsWith('- '));
+        lines.splice(first + 4, 2, '- manifests 1004 and 1005 via document — Days 5-6');
+        expect(patchLedgerProposal(review, proposal, { removals: [] })).toMatchObject({ ok: true, replacement: lines.join('\n') });
+    });
+
+    test('nothing usable left: one retry that names the lines and the prompt limit, then the second answer stands', async () => {
+        proposalApi(() => ({ keep: [3], changed: [{ s: [1, 2], t: apiRequests.length === 1 ? tooLong(990) : 'line one\nline two' }] }));
+        const { review, proposal, retryReason } = await requestFor(ORIGINAL);
+        expect(apiRequests).toHaveLength(2);
+        const note = apiRequests[1].userContent.slice(apiRequests[0].userContent.length);
+        expect(note).toContain('the text for sources 1–2 is 990 characters (the limit is 800)');
+        expect(note).not.toContain('968');
+        expect(retryReason).toContain('none of the changes');
+        expect(review.fallbacks).toEqual([{ lines: [1, 2], reason: expect.stringContaining('line break') }]);
+        expect(proposal.records).toEqual(originalLedgerProposal(review).records);
+    });
+
+    test('a ledger line holding a section marker no longer makes Condense impossible', async () => {
+        const content = ORIGINAL.replace('the gate code is 7314', 'Ezra copied the [Dossier] folder');
+        useGoodApi();
+        const { review, proposal } = await requestFor(content);
+        expect(apiRequests).toHaveLength(1);
+        expect(review.fallbacks).toEqual([]);
+        expect(patchLedgerProposal(review, proposal, { removals: [] }).replacement).toContain('- Ezra copied the [Dossier] folder via document — Day 7');
+    });
+});
+
+describe('what a retry tells the model and the user', () => {
+    const SECRET = 'PROVIDER-DETAIL-42';
+    const reply = (build) => request => {
+        const reviewId = /<review_id>([^<]+)<\/review_id>/.exec(request.userContent)[1];
+        return JSON.stringify({ version: 2, reviewId, keep: [], changed: [], ...build });
+    };
+    const boom = extra => () => { throw Object.assign(new Error(SECRET), extra); };
+
+    test.each([
+        ['a transport error: nothing to correct', boom({}), null, 'the first request failed'],
+        ['a cut-off response', boom({ _isLengthError: true }), 'cut off at the output limit', 'cut off at the output limit'],
+        ['broken JSON', () => '{"version":2,', 'it was not complete strict JSON', 'was not complete JSON'],
+        ['one missing line', reply({ keep: [1, 3] }), 'it left out 1 source number: 2.', '1 source line was missing from the first response'],
+        ['several missing lines', reply({ keep: [1] }), 'it left out 2 source numbers: 2–3.', '2 source lines were missing from the first response'],
+        ['a repeated line', reply({ keep: [1, 2, 3], changed: [{ s: [3], t: 'again' }] }), 'it listed source number 3 more than once', 'used source line 3 more than once'],
+        ['an unknown line', reply({ keep: [1, 2, 3, 77] }), 'Valid numbers are plain integers from 1 to 3', 'a source line that does not exist'],
+        ['an invented field', reply({ keep: [1, 2, 3], [SECRET]: true }), 'did not match the OUTPUT FORMAT', 'did not match the required format'],
+        ['a stale review id', reply({ keep: [1, 2, 3], reviewId: SECRET }), 'Echo the review id exactly', 'did not match the required format'],
+    ])('%s', async (_label, firstAnswer, toModel, toUser) => {
+        setFakeApi(request => {
+            apiRequests.push(request);
+            return apiRequests.length === 1 ? firstAnswer(request) : condensedProposalJson(request.userContent);
+        });
+        seedBook();
+        const { capture } = await prepareLedgerCleanup({ name: NPC, uid: 7 });
+        const sentBeforeRetry = [];
+        const onRetry = vi.fn(() => sentBeforeRetry.push(apiRequests.length));
+        const result = await requestLedgerProposal({ capture, onRetry });
+        expect(apiRequests).toHaveLength(2);
+        const [first, second] = apiRequests.map(request => request.userContent);
+        expect(second.startsWith(first)).toBe(true);
+        const note = second.slice(first.length);
+        if (toModel === null) expect(note).toBe('');
+        else {
+            expect(note).toContain(toModel);
+            expect(note).toContain('every source number exactly once');
+        }
+        // The old reminder blamed the JSON for everything.
+        if (!/strict JSON/.test(toModel ?? '')) expect(note).not.toContain('strict JSON');
+        expect(note).not.toContain(SECRET);
+        expect(note).not.toContain(':source:');
+        // The user hears about the second billable request before it is sent.
+        expect(onRetry).toHaveBeenCalledTimes(1);
+        expect(sentBeforeRetry).toEqual([1]);
+        expect(onRetry.mock.calls[0][0].reason).toContain(toUser);
+        expect(result.retryReason).toContain(toUser);
+        expect(result.retryReason).not.toContain(SECRET);
+    });
+
+    test('line numbers collapse into runs and a long list is capped', () => {
+        expect(formatLineNumbers([184, 3, 182, 183, 181, 190])).toBe('3, 181–184, 190');
+        const scattered = formatLineNumbers(Array.from({ length: 60 }, (_, i) => i * 2 + 1));
+        expect(scattered).toMatch(/^1, 3, 5, .*39, and more$/);
     });
 });
 
@@ -1324,6 +1453,76 @@ describe('apply', () => {
 });
 
 // ─── Drafts, regeneration, scope detach ──────────────────────────────────────
+
+describe('retries and kept originals in the modal', () => {
+    const fourLines = `${ORIGINAL}\n- the east crane is broken via witness — Day 8`;
+    const mixed = request => {
+        const reviewId = /<review_id>([^<]+)<\/review_id>/.exec(request.userContent)[1];
+        return JSON.stringify({
+            version: 2, reviewId, keep: [],
+            changed: [{ s: [1, 2], t: 'smugglers and guild keys at the north wharf via told/witness — Day 5-7' }, { s: [3, 4], t: 'x'.repeat(1200) }],
+        });
+    };
+    const notice = () => body().querySelector('.kt-condense-fallbacks');
+
+    test('the status bar explains the second request while it runs and after it succeeds', async () => {
+        let finish;
+        setFakeApi(request => {
+            apiRequests.push(request);
+            if (apiRequests.length === 1) return '{"version":2,';
+            return new Promise(resolve => { finish = () => resolve(condensedProposalJson(request.userContent)); });
+        });
+        await openReview();
+        body().querySelector('.kt-condense-consent-box').click();
+        body().querySelector('.kt-condense-generate').click();
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+        expect(statusText()).toBe('Retrying (request 2 of 2) — the first response was not complete JSON.');
+        finish();
+        await vi.waitFor(() => expect(body().querySelector('.kt-condense-records')).toBeTruthy());
+        expect(statusText()).toContain('Proposal ready after 2 requests (the first response was not complete JSON): 3 sources → 2 records.');
+        expect(notice()).toBeNull();
+    });
+
+    test('kept originals are listed in the review and stay through an edit, a resume and an export', async () => {
+        setFakeApi(request => { apiRequests.push(request); return mixed(request); });
+        await openReview({ npcContent: fourLines });
+        await consentAndGenerate();
+        expect(apiRequests).toHaveLength(1);
+        expect(statusText()).toContain('Proposal ready: 4 sources → 3 records.');
+        expect(notice().textContent).toContain('1 proposed change could not be used');
+        expect(notice().querySelector('li').textContent).toBe('Lines 3–4: the proposed text is 1200 characters (maximum 968).');
+        expect(body().querySelector('.kt-condense-counts').textContent).toContain('1 changed, 2 kept as written');
+
+        const area = body().querySelector('.kt-condense-text');
+        area.value = 'smugglers use the north wharf; guild keys seen there via told/witness — Day 5-7';
+        area.dispatchEvent(new Event('change', { bubbles: true }));
+        expect(notice()).toBeTruthy();
+        body().querySelector('.kt-condense-keep').click(); // a full re-render
+        expect(notice()).toBeTruthy();
+
+        body().querySelector('.kt-condense-draft-export-review').click();
+        expect(getFakeDownloadJsonCalls().at(-1).data.review.fallbacks).toEqual([{ lines: [3, 4], reason: 'is 1200 characters (maximum 968)', length: 1200 }]);
+
+        modalEl()._closeModal();
+        await openLedgerCleanupReviewModal(NPC, 7);
+        await vi.waitFor(() => expect(body()?.querySelector('.kt-condense-resume')).toBeTruthy());
+        body().querySelector('.kt-condense-resume').click();
+        expect(notice().textContent).toContain('Lines 3–4');
+    });
+
+    test('a proposal with kept originals applies only what survived', async () => {
+        setFakeApi(mixed);
+        await openReview({ npcContent: fourLines });
+        await consentAndGenerate();
+        body().querySelector('.kt-condense-apply').click();
+        body().querySelector('.kt-condense-confirm-apply').click();
+        await vi.waitFor(() => expect(body().querySelector('.kt-condense-applied')).toBeTruthy());
+        expect(entry7().content).toBe(fourLines.replace(
+            '- smugglers use the north wharf via told — Day 5\n- Mara saw guild keys on the north wharf via witness — Day 7',
+            '- smugglers and guild keys at the north wharf via told/witness — Day 5-7',
+        ));
+    });
+});
 
 describe('drafts, regeneration, and scope detach', () => {
     test.each(['resolve', 'reject', 'cancel'])('chat switch detaches an unresolved request before it can %s', async completion => {

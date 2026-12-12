@@ -636,6 +636,10 @@ export const RELATIONSHIP_EXTRACT_RESPONSE = Object.freeze({
 // by validateLedgerProposal before a human ever sees a preview; the model
 // cannot delete anything (pruning is advisory, removals are separate explicit
 // user decisions).
+//
+// The prompt asks for 800 characters while the validator accepts
+// LEDGER_RECORD_MAX_CHARS (968). The gap is deliberate: models do not count
+// characters reliably, so a near miss still passes.
 
 export const LEDGER_CLEANUP_PROMPT = `You are a continuity editor for an ongoing roleplay. The user has opened one NPC's Knowledge Ledger for REVIEWED condensation. Your job is to propose a condensation that accounts for every original line, so a human can review it before anything changes.
 
@@ -650,7 +654,7 @@ ABSOLUTE RULES:
 - Merge conservatively. Combine lines only when they are about the same underlying fact or event AND none of the distinctions above would be blurred. When unsure, keep the lines — "keep" is always acceptable.
 - Retain concrete details: numbers, codes, dates, names, and identifiers. If a changed record deliberately drops a detail, say so in its "n" note. Never drop a code, date, or name silently.
 - Lines recording the NPC's own unresolved plans or commitments ("plans to", "will", "agreed to") are legacy entries: keep them represented — in "keep", or in a changed record that still states them as unresolved plans — never convert them into established facts, and never drop them.
-- A changed record's "t" text is ONE line: no line breaks, no leading "- ", at most ${LEDGER_ITEM_LIMITS.fact} characters, typically one sentence — the shortest text that keeps every retained detail.
+- A changed record's "t" text is ONE line: no line breaks, no leading "- ", at most ${LEDGER_ITEM_LIMITS.fact} characters, typically one sentence — the shortest text that keeps every retained detail. If a faithful merge would run longer, use smaller groups or keep the lines separate — never cut a fact to make one fit.
 
 OUTPUT FORMAT ("version" is always 2; "reviewId" must echo the exact id from <review_id>; source numbers are plain integers, never strings):
 {
@@ -673,3 +677,8 @@ Guidance:
 - Output grows with every changed record; lines left in "keep" cost almost nothing. Change a line only for a real saving.
 - "pruningSuggestions" are advisory only — they never remove content, and a human reviews every one. A suggested source still appears in "keep" or "changed". A suggestion's "r" must name the matching source number and the shared fact; a bare "duplicate" claim is not useful.
 - If nothing can be safely condensed, put every source number in "keep", leave "changed" empty, and return an empty "pruningSuggestions" array.`;
+
+/** requestLedgerProposal's one retry; see buildRetryReminder. */
+export const LEDGER_CLEANUP_RESPONSE = Object.freeze({
+    reminder: 'Correct that and answer the whole request again, with every source number exactly once, in "keep" or in one "changed" record. Output ONLY the proposal JSON object — no prose, no code fences.',
+});

@@ -2805,6 +2805,25 @@ h4.kt-npc-name {
     overflow-wrap: anywhere;
 }
 
+.kt-condense-fallbacks {
+    margin: 0 0 10px;
+    font-size: 12px;
+    color: var(--mwt-warning);
+}
+
+.kt-condense-fallbacks p {
+    margin: 0;
+}
+
+.kt-condense-fallbacks ul {
+    margin: 2px 0 0;
+    padding: 0 0 0 20px;
+}
+
+.kt-condense-fallbacks li {
+    overflow-wrap: anywhere;
+}
+
 .kt-condense-draft-offer {
     margin: 0 0 10px;
     padding: 8px 10px;

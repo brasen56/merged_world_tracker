@@ -12,6 +12,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > **v1.4.23** onward are written as releases happen. For commit-level detail,
 > browse `git log` or the GitHub compare links at the bottom of this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **🧹 Condense no longer throws away a whole proposal over one bad merge**
+  (reported on GitHub: one merge 15 characters over the limit discarded a
+  17-record proposal and cost a second request).
+  - **The limit now matches the ledger's own.** A scan may store a fact of 800
+    characters plus a source and a date of 80 each, a line of up to 968.
+    Condense held the whole line to 800, so it refused lines a scan could have
+    written. It now accepts 968, for merges and for your own edits in the
+    review. The model is still asked for 800, so a near miss passes.
+  - **A change that can't be stored falls back on its own.** If one proposed
+    text is still too long, has a line break, or contains a section heading,
+    only that record goes back to its exact original lines, in their original
+    places. The review lists which lines and why, and the rest of the proposal
+    is kept without a second request. Missing, repeated or unknown source
+    lines and broken JSON still reject the whole response.
+  - **The retry says what was actually wrong.** Every second request claimed
+    the first answer "was not complete strict JSON", even after a network
+    error or a missing line. It now names the problem (for example *it left
+    out 3 source numbers: 12, 40–41*), and a failed request is simply sent
+    again.
+  - **You can see why a second request was sent.** The status line gives the
+    reason while the retry runs and again when the proposal is ready.
+- **🧹 Condense works on ledgers that contain a section marker.** A ledger line
+  containing `[Dossier]` or `Knowledge Ledger:` made every proposal fail, even
+  one that changed nothing, after two requests. A line kept exactly as written
+  is no longer checked for its own text.
+
 ## [2.22.0]
 
 ### Added

@@ -3,8 +3,9 @@ import {
     parseLedger, ledgerSpan, captureLedgerReview, parseLedgerProposal,
     originalLedgerProposal, validateLedgerProposal, ledgerDetailWarnings,
     editLedgerRecord, keepLedgerOriginals, removeLedgerSources,
-    patchLedgerProposal, validateLedgerReplacement,
+    patchLedgerProposal, validateLedgerReplacement, restoreUnusableRecords,
 } from '../knowledge/ledger_cleanup.js';
+import { LEDGER_RECORD_MAX_CHARS } from '../knowledge/field_contract.js';
 import {
     KNOWLEDGE_CONCISION_DOCUMENTS as documents, LEDGER_COVERAGE_RECORDS,
     buildDossierDocument, buildRepresentativeLedgerEntry, renderLedgerLines,
@@ -121,8 +122,76 @@ describe('strict cleanup JSON and complete source ownership', () => {
     });
 });
 
+describe('restoring the originals of unusable records', () => {
+    const ledger = `Knowledge Ledger:\n${['a', 'b', 'c', 'd', 'e', 'f'].map((fact, i) => `- ${fact} via told — Day ${i + 1}`).join('\n')}`;
+    const TOO_LONG = 'x'.repeat(LEDGER_RECORD_MAX_CHARS + 1);
+    const setup = records => {
+        const review = captureLedgerReview(ledger, 'fallback');
+        const id = n => review.sources[n - 1].id;
+        const originals = originalLedgerProposal(review).records;
+        const proposal = { ...originalLedgerProposal(review), records: records({ id, keep: n => originals[n - 1] }) };
+        return { review, proposal };
+    };
+
+    test('a merge of lines that are not neighbours goes back without reordering the ledger', () => {
+        const { review, proposal } = setup(({ id, keep }) => [
+            { id: 'r1', text: TOO_LONG, sourceIds: [id(5), id(1)], notes: 'too much' },
+            keep(2),
+            { id: 'r2', text: 'c and d via told — Day 3-4', sourceIds: [id(3), id(4)], notes: 'kept' },
+            keep(6),
+        ]);
+        const snapshot = structuredClone(proposal);
+        const result = restoreUnusableRecords(review, proposal);
+        expect(proposal).toEqual(snapshot);
+        expect(result.changed).toBe(1);
+        expect(result.fallbacks).toEqual([{ lines: [1, 5], reason: 'is 969 characters (maximum 968)', length: 969 }]);
+        expect(result.proposal.records[2]).toEqual(snapshot.records[2]); // the good merge is untouched
+        expect(patchLedgerProposal(review, result.proposal).replacement).toBe(ledger.replace('- c via told — Day 3\n- d via told — Day 4', '- c and d via told — Day 3-4'));
+    });
+    test.each([
+        ['a line break', 'one\ntwo', 'contains a line break'],
+        ['a forged heading', 'Knowledge Ledger: mine now', 'contains a "Knowledge Ledger:" heading'],
+        ['a forged dossier header', '[Dossier] Someone Else', 'contains the [Dossier] header marker'],
+        ['a leading bullet', '- merged', 'starts with "- "'],
+        ['the empty placeholder', '(no entries yet)', 'is the empty-ledger placeholder'],
+        ['no text', '  ', 'is empty'],
+    ])('%s restores that record only, and the text is never quoted back', (_label, text, reason) => {
+        const { review, proposal } = setup(({ id, keep }) => [
+            { id: 'r1', text, sourceIds: [id(1), id(2)], notes: '' }, keep(3), keep(4),
+            { id: 'r2', text: 'e and f via told — Day 5-6', sourceIds: [id(5), id(6)], notes: '' },
+        ]);
+        const result = restoreUnusableRecords(review, proposal);
+        expect(result).toMatchObject({ changed: 1, fallbacks: [{ lines: [1, 2], reason: expect.stringContaining(reason) }] });
+        expect(result.fallbacks[0]).not.toHaveProperty('length');
+        expect(JSON.stringify(result.fallbacks)).not.toMatch(/mine now|Someone Else|two"/);
+        expect(validateLedgerProposal(review, result.proposal).ok).toBe(true);
+    });
+    test('counts nothing as changed when every record is unusable or already original', () => {
+        const { review, proposal } = setup(({ id, keep }) => [
+            { id: 'r1', text: TOO_LONG, sourceIds: [id(1), id(2)], notes: '' },
+            { id: 'r2', text: keep(3).text, sourceIds: [id(3)], notes: 'listed as changed, but identical' },
+            keep(4), keep(5), keep(6),
+        ]);
+        const result = restoreUnusableRecords(review, proposal);
+        expect(result.changed).toBe(0);
+        expect(patchLedgerProposal(review, result.proposal).replacement).toBe(ledger);
+    });
+    test('never hides a problem with ownership, coverage or shape', () => {
+        for (const break_ of [
+            ({ id, keep }) => [{ id: 'r1', text: TOO_LONG, sourceIds: [id(1), 'unknown'], notes: '' }, keep(2), keep(3), keep(4), keep(5), keep(6)],
+            ({ id, keep }) => [{ id: 'r1', text: TOO_LONG, sourceIds: [id(1)], notes: '' }, keep(3), keep(4), keep(5), keep(6)],
+            ({ id, keep }) => [{ id: 'r1', text: TOO_LONG, sourceIds: [id(1), id(2)], notes: '' }, keep(2), keep(3), keep(4), keep(5), keep(6)],
+            ({ id, keep }) => [{ id: 'r1', text: TOO_LONG, sourceIds: [id(1)], notes: 7 }, keep(2), keep(3), keep(4), keep(5), keep(6)],
+            ({ id, keep }) => [{ id: 'r1', sourceIds: [id(1)], notes: '' }, keep(2), keep(3), keep(4), keep(5), keep(6)],
+        ]) {
+            const { review, proposal } = setup(break_);
+            expect(validateLedgerProposal(review, restoreUnusableRecords(review, proposal).proposal).ok).toBe(false);
+        }
+    });
+});
+
 describe('edited warnings and final commit adapter', () => {
-    test.each(['<!-- mwt:relationships:start -->', '[Dossier] forged', 'Knowledge Ledger:', '(no entries yet)', ' (no entries yet) ', 'x'.repeat(801)])('rejects unsafe merged text: %s', text => {
+    test.each(['<!-- mwt:relationships:start -->', '[Dossier] forged', 'Knowledge Ledger:', '(no entries yet)', ' (no entries yet) ', 'x'.repeat(LEDGER_RECORD_MAX_CHARS + 1)])('rejects unsafe merged text: %#', text => {
         const review = capture();
         const proposal = merge(review);
         proposal.records[0].text = text;
@@ -133,10 +202,27 @@ describe('edited warnings and final commit adapter', () => {
         const review = captureLedgerReview(`Knowledge Ledger:\n- ${'x'.repeat(1000)}`, 'legacy');
         const proposal = originalLedgerProposal(review);
         expect(validateLedgerProposal(review, proposal).ok).toBe(true);
-        proposal.records[0].text = 'y'.repeat(801);
-        expect(validateLedgerProposal(review, proposal).ok).toBe(false);
-        proposal.records[0].text = 'y'.repeat(800);
+        proposal.records[0].text = 'y'.repeat(969);
+        expect(validateLedgerProposal(review, proposal)).toMatchObject({ ok: false, reason: 'Invalid ledger record: the text is 969 characters (maximum 968).' });
+        proposal.records[0].text = 'y'.repeat(968);
         expect(validateLedgerProposal(review, proposal).ok).toBe(true);
+    });
+    // Restoring originals is only a safe fallback if an untouched line always
+    // validates. These used to make even a perfect keep-all answer fail.
+    test.each([
+        'Ezra read the [Dossier] folder via document — Day 3',
+        'the page was titled Knowledge Ledger: volume two via document — Day 3',
+        'a note with <!-- mwt:relationships:start --> in it via document — Day 3',
+        '- a hand-typed second bullet',
+        'a \u2028 separator pasted from a web page',
+        ' ',
+    ])('an untouched line is never refused for its own text, but new text is: %#', line => {
+        const document = `Knowledge Ledger:\n- ${line}\n- b via told — Day 4`;
+        const review = captureLedgerReview(document, 'odd');
+        const proposal = originalLedgerProposal(review);
+        expect(patchLedgerProposal(review, proposal)).toMatchObject({ ok: true, replacement: document, warnings: [] });
+        proposal.records = [{ id: 'm', text: line, sourceIds: review.sources.map(s => s.id), notes: '' }];
+        expect(validateLedgerProposal(review, proposal).ok).toBe(false);
     });
     test('gate-code/date loss is advisory and recomputed after mapped edits', () => {
         const review = capture();

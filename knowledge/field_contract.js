@@ -114,6 +114,17 @@ export const FIELD_CONTRACT_BY_KEY = Object.freeze(
 /** Ledger item bounds (D4a). Facts are non-empty single lines; ids stay short. */
 export const LEDGER_ITEM_LIMITS = Object.freeze({ fact: 800, source: 80, date: 80 });
 
+/**
+ * The longest line those bounds can store, without its leading "- ":
+ * "<fact> via <source> — <date>" (formatLedgerLine in knowledge/lorebook.js).
+ * Condense rewrites whole lines, so it is held to this total rather than to
+ * the fact bound alone. The text is never split back into its three parts: a
+ * merged line can hold several dates and sources, or those separators inside
+ * the fact.
+ */
+export const LEDGER_RECORD_MAX_CHARS = LEDGER_ITEM_LIMITS.fact + ' via '.length
+    + LEDGER_ITEM_LIMITS.source + ' — '.length + LEDGER_ITEM_LIMITS.date;
+
 /** Keys that may arrive as arrays/objects and are coerced downstream by
  * stringifyDossierValue (knowledge/lorebook.js) — allowed only for these. */
 const STRUCTURED_KEYS = new Set(['secrets', 'canon_lock']);

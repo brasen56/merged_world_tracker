@@ -104,11 +104,14 @@ Bounds were chosen as ≥ ~2× the longest legitimate value in the Phase 0 fixtu
 | Secrets | 1200 | single line; tier separator ` \| ` as today |
 | Ledger fact | 800 | non-empty; no line breaks |
 | Ledger source / date | 80 / 80 | non-empty source falls back to `unknown` |
+| Condensed ledger line | 968 | the three ledger bounds plus ` via ` and ` — ` (`LEDGER_RECORD_MAX_CHARS`); a line kept exactly as written is not checked |
 | Header line | 300 | `name \| species \| descriptor` shape, creation paths |
 
 **"Single line" is a storage-format constraint, not a style choice:** entries are line-oriented (`Label: value`, one line per field, knowledge/lorebook.js:985–1032), so a value containing a line break corrupts the structure. Validation **rejects** line-break-containing values; it never joins, slices, or reflows them.
 
 **Rejection behavior (uniform):** a value failing type/structure/size is dropped with a field-specific surfaced reason; the existing entry keeps its old value, a new entry falls back to its unknown/empty convention; unrelated valid updates in the same proposal are retained; retries stay bounded to the existing two-attempt pattern. Also rejected, never silently sliced: label/heading forgery (a value whose text would parse as another field label or a `Knowledge Ledger:` heading), and managed-block markers (`<!-- mwt:relationships:`). Values may be string/number/boolean, plus the documented structured shapes for secrets/canon_lock that `stringifyDossierValue` already coerces (knowledge/lorebook.js:899); anything else is rejected before coercion.
+
+*Amendment (2026-12-12, after a GitHub report):* Condense did not follow the rule above. It held a whole condensed line, source and date included, to the 800-character *fact* bound, and one record over it discarded the entire proposal. The bound is now the longest line a scan can store, and a record whose text fails structure or size is replaced by its exact original lines (`restoreUnusableRecords`, knowledge/ledger_cleanup.js) and listed in the review. Source ownership, coverage, JSON and schema failures still reject the whole response.
 
 ### D4b — Request-capacity policy
 

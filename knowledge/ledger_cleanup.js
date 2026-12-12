@@ -12,13 +12,15 @@
  * approve removals. Revalidate after every decision and again before commit.
  */
 
-import { structuralRejection, LEDGER_ITEM_LIMITS } from './field_contract.js';
+import { structuralRejection, LEDGER_RECORD_MAX_CHARS } from './field_contract.js';
 
 export const LEDGER_PROPOSAL_VERSION = 1;
 const fail = (reason) => ({ ok: false, reason });
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exactKeys = (value, keys) => object(value) && Object.keys(value).every(key => keys.includes(key));
 const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+/** A stored ledger line without its "- " marker: what a record's text holds. */
+const lineText = source => source.text.replace(/^\s*- /, '');
 
 /** D6 boundary parser. Unsupported boundaries fail closed, with suspect lines. */
 export function parseLedger(content) {
@@ -163,6 +165,69 @@ export function ledgerDetailWarnings(sources, text) {
 }
 
 /**
+ * Why `text` cannot be stored as one ledger line, or null when it can.
+ * `reason` completes "the text …" and never quotes the text itself. `length`
+ * is set only when the text is too long.
+ */
+function ledgerTextIssue(text) {
+    if (!text.trim()) return { reason: 'is empty' };
+    if (/^\s*- /.test(text)) return { reason: 'starts with "- "' };
+    const structure = structuralRejection(text);
+    if (structure) return { reason: structure };
+    if (text.trim() === '(no entries yet)') return { reason: 'is the empty-ledger placeholder' };
+    if (text.length > LEDGER_RECORD_MAX_CHARS) return { reason: `is ${text.length} characters (maximum ${LEDGER_RECORD_MAX_CHARS})`, length: text.length };
+    return null;
+}
+
+/**
+ * One source kept exactly as stored. The text checks do not apply to it: the
+ * line is already in the entry and is written back byte for byte, however long
+ * or odd it is. So "keep every line" is always a valid proposal.
+ */
+const keepsOriginalText = (sources, text) => sources.length === 1 && lineText(sources[0]) === text;
+
+const originalRecord = source => ({ id: `original:${source.id}`, text: lineText(source), sourceIds: [source.id], notes: '' });
+
+/** Records in the order of their earliest source, so no edit reorders a ledger. */
+function inSourceOrder(review, records) {
+    const order = new Map(review.sources.map(source => [source.id, source.order]));
+    const first = record => Math.min(...record.sourceIds.map(id => order.get(id)));
+    return [...records].sort((a, b) => first(a) - first(b));
+}
+
+/**
+ * Put the exact originals back for every record whose TEXT cannot be stored
+ * (too long, a line break, a forged heading), so one bad merge does not throw
+ * away the rest of a proposal (D4a: an invalid value is dropped whole and
+ * unrelated valid updates are kept).
+ *
+ * Only the text is judged here. Which sources a record owns is what makes the
+ * swap safe, so anything wrong with the ownership, coverage or shape is left
+ * for validateLedgerProposal, which must still run on the result.
+ *
+ * @returns {{proposal: object, changed: number,
+ *   fallbacks: Array<{lines: number[], reason: string, length?: number}>}}
+ *   `changed` counts the records left that differ from their originals;
+ *   `lines` are 1-based source numbers, ascending.
+ */
+export function restoreUnusableRecords(review, proposal) {
+    const byId = new Map(review.sources.map(source => [source.id, source]));
+    const fallbacks = [];
+    let changed = 0;
+    const records = proposal.records.flatMap(record => {
+        const sources = record.sourceIds.map(id => byId.get(id));
+        if (typeof record.text !== 'string' || typeof record.notes !== 'string' || !sources.length || sources.includes(undefined)) return [record];
+        if (keepsOriginalText(sources, record.text)) return [record];
+        const issue = ledgerTextIssue(record.text);
+        if (!issue) { changed++; return [record]; }
+        fallbacks.push({ lines: sources.map(source => source.order + 1).sort((a, b) => a - b), ...issue });
+        return sources.map(originalRecord);
+    });
+    if (!fallbacks.length) return { proposal, changed, fallbacks };
+    return { proposal: { ...proposal, records: inSourceOrder(review, records) }, changed, fallbacks };
+}
+
+/**
  * Model shape: { version, reviewId, records:[{id,text,sourceIds,notes}],
  * pruningSuggestions:[{sourceIds,reason}], notes }.
  * text is one ledger item's CONTENT, without '- ' or any newline. notes are
@@ -186,8 +251,8 @@ export function validateLedgerProposal(review, proposal, decisions = { removals:
     }
     for (const record of proposal.records) {
         if (!exactKeys(record, ['id', 'text', 'sourceIds', 'notes']) || !nonempty(record.id) || recordIds.has(record.id) ||
-            !nonempty(record.text) || /[\r\n\u2028\u2029]/.test(record.text) || /^\s*- /.test(record.text) ||
-            !Array.isArray(record.sourceIds) || !record.sourceIds.length || typeof record.notes !== 'string') return fail('Malformed record, duplicate record ID, or multiline/structural text.');
+            typeof record.text !== 'string' || !Array.isArray(record.sourceIds) || !record.sourceIds.length ||
+            typeof record.notes !== 'string') return fail('Malformed record or duplicate record ID.');
         recordIds.add(record.id);
         const sources = [];
         for (const sourceId of record.sourceIds) {
@@ -196,14 +261,12 @@ export function validateLedgerProposal(review, proposal, decisions = { removals:
             owners.set(sourceId, record.id);
             sources.push(byId.get(sourceId));
         }
-        // Exact legacy originals may be kept without forcing a lossy rewrite.
-        const exact = sources.length === 1 && sources[0].text.replace(/^\s*- /, '') === record.text;
-        const structure = structuralRejection(record.text);
-        if (structure) return fail(`Invalid ledger record: ${structure}.`);
-        if (record.text.trim() === '(no entries yet)') return fail('An empty-ledger placeholder cannot represent source coverage. Use explicit removals instead.');
-        if (!exact && record.text.length > LEDGER_ITEM_LIMITS.fact) return fail(`Ledger record exceeds the ${LEDGER_ITEM_LIMITS.fact}-character bound.`);
-        // A line kept exactly as written changed nothing, so it has nothing to warn about.
-        if (!exact) for (const warning of ledgerDetailWarnings(sources, record.text)) warnings.push({ recordId: record.id, ...warning });
+        // A line kept exactly as written changed nothing: no text to check,
+        // nothing to warn about, and no lossy rewrite forced on a legacy line.
+        if (keepsOriginalText(sources, record.text)) continue;
+        const issue = ledgerTextIssue(record.text);
+        if (issue) return fail(`Invalid ledger record: the text ${issue.reason}.`);
+        for (const warning of ledgerDetailWarnings(sources, record.text)) warnings.push({ recordId: record.id, ...warning });
     }
     for (const suggestion of proposal.pruningSuggestions) {
         if (!exactKeys(suggestion, ['sourceIds', 'reason']) || !Array.isArray(suggestion.sourceIds) || !suggestion.sourceIds.length ||
@@ -220,7 +283,7 @@ export function originalLedgerProposal(review) {
     if (!check.ok) throw new Error(check.reason);
     return {
         version: LEDGER_PROPOSAL_VERSION, reviewId: review.reviewId,
-        records: review.sources.map(source => ({ id: `original:${source.id}`, text: source.text.replace(/^\s*- /, ''), sourceIds: [source.id], notes: '' })),
+        records: review.sources.map(originalRecord),
         pruningSuggestions: [], notes: '',
     };
 }
@@ -254,9 +317,7 @@ export function keepLedgerOriginals(review, proposal, sourceIds, decisions = { r
         if (record.sourceIds.some(id => selected.has(id))) record.sourceIds.forEach(id => selected.add(id));
     }
     const originals = originalLedgerProposal(review).records.filter(record => selected.has(record.sourceIds[0]));
-    const records = [...proposal.records.filter(record => !record.sourceIds.some(id => selected.has(id))), ...originals];
-    const order = new Map(review.sources.map(source => [source.id, source.order]));
-    records.sort((a, b) => Math.min(...a.sourceIds.map(id => order.get(id))) - Math.min(...b.sourceIds.map(id => order.get(id))));
+    const records = inSourceOrder(review, [...proposal.records.filter(record => !record.sourceIds.some(id => selected.has(id))), ...originals]);
     const next = { proposal: { ...proposal, records }, decisions: { removals: decisions.removals.filter(removal => !selected.has(removal.sourceId)) } };
     assertValid(review, next.proposal, next.decisions);
     return next;
@@ -286,13 +347,13 @@ export function patchLedgerProposal(review, proposal, decisions) {
     const sources = new Map(review.sources.map(source => [source.id, source]));
     const parts = proposal.records.map(record => {
         const source = record.sourceIds.length === 1 ? sources.get(record.sourceIds[0]) : null;
-        const exact = source && source.text.replace(/^\s*- /, '') === record.text;
+        const exact = source && lineText(source) === record.text;
         return { text: exact ? source.text : `- ${record.text}`, eol: exact ? source.eol : parsed.eol };
     });
     // The last item's original separator is outside the owned span. Empty
     // output is a placeholder, never a missing section or implicit deletion.
     let body = parts.map((part, i) => part.text + (i < parts.length - 1 ? part.eol || parsed.eol : '')).join('');
-    const unchanged = proposal.records.length === review.sources.length && proposal.records.every((record, i) => record.sourceIds.length === 1 && record.sourceIds[0] === review.sources[i].id && record.text === review.sources[i].text.replace(/^\s*- /, ''));
+    const unchanged = proposal.records.length === review.sources.length && proposal.records.every((record, i) => record.sourceIds.length === 1 && record.sourceIds[0] === review.sources[i].id && record.text === lineText(review.sources[i]));
     if (unchanged) body = parsed.body; // includes original inter-item blank lines
     if (!parts.length) body = '- (no entries yet)';
     const replacement = review.original.slice(0, parsed.start) + body + review.original.slice(parsed.end);

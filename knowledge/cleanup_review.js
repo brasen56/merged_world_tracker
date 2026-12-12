@@ -9,8 +9,8 @@
  *   - the model request itself (ledger + NPC name ONLY in the payload, `[sN]`
  *     source labels out and a compact keep-list response back, manual
  *     trigger, cancellable via signal, strict parseLedgerProposal — never the
- *     lenient repair path — then expandKeepListProposal and
- *     validateLedgerProposal before any preview),
+ *     lenient repair path — then expandKeepListProposal,
+ *     restoreUnusableRecords and validateLedgerProposal before any preview),
  *   - in-memory review drafts that survive modal close and scope sweeps while
  *     remaining bound to their origin (they are UI state, never prompt context),
  *   - apply/restore wrappers wiring validateLedgerReplacement and ledgerSpan
@@ -24,13 +24,15 @@
 import { resolveApiCall, isCancellation } from '../core/index.js';
 import { estimateTokens } from '../core/context.js';
 import { captureScope, scopeStillCurrent } from '../core/scope.js';
-import { LEDGER_CLEANUP_PROMPT } from './prompts.js';
+import { LEDGER_CLEANUP_PROMPT, LEDGER_CLEANUP_RESPONSE, buildRetryReminder } from './prompts.js';
+import { LEDGER_ITEM_LIMITS } from './field_contract.js';
 import { getSettings, hasValidSettings } from './settings.js';
 import { ktFetchFromApi } from './lorebook.js';
 import {
     parseLedger,
     captureLedgerReview,
     parseLedgerProposal,
+    restoreUnusableRecords,
     validateLedgerProposal,
     LEDGER_PROPOSAL_VERSION,
     patchLedgerProposal,
@@ -89,10 +91,11 @@ const SUGGESTION_KEYS = ['s', 'r'];
  * non-integer, out-of-range or repeated numbers, unknown fields, and shapes
  * that cannot be translated fail closed — nothing is guessed or dropped. Text,
  * notes, reasons and the review id pass through for the validator to judge.
- * Records are ordered by their earliest source.
+ * Records are ordered by their earliest source. A refusal over a source number
+ * also carries `repeated` (the number) or `unknownNumber`, for the retry.
  */
 export function expandKeepListProposal(review, wire) {
-    const refuse = reason => ({ ok: false, reason });
+    const refuse = (reason, extra = {}) => ({ ok: false, reason, ...extra });
     const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
     const shown = value => (typeof value === 'string' ? `"${value.slice(0, 40)}"` : typeof value === 'number' ? String(value) : 'a non-number value');
     const unknownKey = (value, keys) => Object.keys(value).find(key => !keys.includes(key));
@@ -104,13 +107,13 @@ export function expandKeepListProposal(review, wire) {
     if (Object.hasOwn(wire, 'pruningSuggestions') && !Array.isArray(wire.pruningSuggestions)) return refuse('"pruningSuggestions" must be an array.');
 
     const sourceOf = n => (Number.isInteger(n) && n >= 1 && n <= review.sources.length ? review.sources[n - 1] : null);
-    const unknownNumber = n => refuse(`The proposal references an unknown source number (${shown(n)}); source numbers are never guessed.`);
+    const unknownNumber = n => refuse(`The proposal references an unknown source number (${shown(n)}); source numbers are never guessed.`, { unknownNumber: true });
     const listed = new Set();
     const placed = [];
     const own = n => {
         const source = sourceOf(n);
         if (!source) return unknownNumber(n);
-        if (listed.has(n)) return refuse(`Source ${n} is listed more than once across "keep" and "changed"; each source must appear exactly once.`);
+        if (listed.has(n)) return refuse(`Source ${n} is listed more than once across "keep" and "changed"; each source must appear exactly once.`, { repeated: n });
         listed.add(n);
         return { ok: true, source };
     };
@@ -345,6 +348,77 @@ export function estimateLedgerCleanup(capture) {
     return { estimate, budget: checkCleanupBudget(estimate) };
 }
 
+// ─── Why an attempt was rejected ─────────────────────────────────────────────
+
+const RANGE_LIMIT = 20;
+
+/** Line numbers with runs collapsed: [3, 181, 182, 183] → "3, 181–183". */
+export function formatLineNumbers(numbers) {
+    const runs = [];
+    for (const n of [...numbers].sort((a, b) => a - b)) {
+        const last = runs.at(-1);
+        if (last && n === last[1] + 1) last[1] = n;
+        else runs.push([n, n]);
+    }
+    const shown = runs.slice(0, RANGE_LIMIT).map(([from, to]) => (from === to ? `${from}` : `${from}–${to}`));
+    return shown.join(', ') + (runs.length > RANGE_LIMIT ? ', and more' : '');
+}
+
+/**
+ * A rejected attempt, described for its two readers. `model` completes "Your
+ * previous response was rejected because …"; null means there was no response
+ * to correct, so the retry carries no reminder. `user` completes "Retrying —
+ * …". Both are fixed wording plus numbers worked out here, never an error
+ * message: those can quote the provider, or field names the model made up.
+ */
+const REJECTED_REQUEST = { model: null, user: 'the first request failed' };
+const REJECTED_TRUNCATED = {
+    model: 'it was cut off at the output limit before the JSON was complete. Change fewer lines this time: leave more numbers in "keep", and keep notes short',
+    user: 'the first response was cut off at the output limit',
+};
+const REJECTED_JSON = { model: 'it was not complete strict JSON', user: 'the first response was not complete JSON' };
+const REJECTED_FORMAT = {
+    model: 'it did not match the OUTPUT FORMAT. Echo the review id exactly, and use only the fields shown there',
+    user: 'the first response did not match the required format',
+};
+
+/** The rejection for a translated response that expand or validate refused. */
+function invalidProposalRejection(review, refusal) {
+    if (refusal.missing?.length) {
+        const missing = new Set(refusal.missing);
+        const lines = review.sources.filter(source => missing.has(source.id)).map(source => source.order + 1);
+        const one = lines.length === 1;
+        return {
+            model: `it left out ${lines.length} source number${one ? '' : 's'}: ${formatLineNumbers(lines)}`,
+            user: `${lines.length} source line${one ? ' was' : 's were'} missing from the first response`,
+        };
+    }
+    if (refusal.repeated) {
+        return {
+            model: `it listed source number ${refusal.repeated} more than once`,
+            user: `the first response used source line ${refusal.repeated} more than once`,
+        };
+    }
+    if (refusal.unknownNumber) {
+        return {
+            model: `it used a source number that is not in <ledger_sources>. Valid numbers are plain integers from 1 to ${review.sources.length}`,
+            user: 'the first response referred to a source line that does not exist',
+        };
+    }
+    return REJECTED_FORMAT;
+}
+
+/** The rejection for a response whose every changed record had to be put back. */
+function nothingUsableRejection(fallbacks) {
+    // The prompt's own limit, not the validator's: one number for the model.
+    const why = ({ length, reason }) => (length ? `is ${length} characters (the limit is ${LEDGER_ITEM_LIMITS.fact})` : reason);
+    const listed = fallbacks.slice(0, 5).map(fallback => `the text for source${fallback.lines.length === 1 ? '' : 's'} ${formatLineNumbers(fallback.lines)} ${why(fallback)}`);
+    return {
+        model: `none of its changed records could be stored: ${listed.join('; ')}. Shorten them without losing facts, use smaller groups, or keep the lines`,
+        user: 'none of the changes in the first response could be used',
+    };
+}
+
 // ─── The model request ───────────────────────────────────────────────────────
 
 /**
@@ -353,8 +427,22 @@ export function estimateLedgerCleanup(capture) {
  * validateLedgerProposal — an invalid or incomplete proposal never reaches a
  * preview, and the returned proposal carries full review ids. Bounded to the
  * shared 2-attempt convention; cancellation is rethrown, never retried.
+ *
+ * One exception to all-or-nothing: a changed record whose text cannot be
+ * stored is replaced by its exact originals (restoreUnusableRecords) and the
+ * rest of the proposal is kept, instead of paying for a second request. That
+ * is listed on the returned review as `fallbacks`: the review is the one
+ * object that stays with the draft through every edit, close and export, and
+ * proposals and records refuse unknown keys. If nothing usable is left, the
+ * first attempt is retried; the second is returned as it is.
+ *
+ * @param {object} options
+ * @param {(retry: {reason: string}) => void} [options.onRetry] called just
+ *   before the second request, which is billed like the first
+ * @returns {Promise<{review: object, proposal: object, warnings: object[],
+ *   retryReason: string|null}>} `retryReason` is null after one request
  */
-export async function requestLedgerProposal({ capture, signal } = {}) {
+export async function requestLedgerProposal({ capture, signal, onRetry } = {}) {
     if (!hasValidSettings()) throw new Error('No API connection configured.');
     // Fresh review id for EVERY request, regenerations included (Phase 2).
     const review = captureLedgerReview(capture.originalContent, newReviewId());
@@ -366,26 +454,28 @@ export async function requestLedgerProposal({ capture, signal } = {}) {
         throw err;
     }
 
-    let lastError = null;
+    let rejection = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
         if (signal?.aborted || !scopeStillCurrent(capture.scopeToken).ok) {
             const err = new Error('The cleanup request was cancelled or its scope changed.');
             err.name = 'AbortError';
             throw err;
         }
+        if (rejection) onRetry?.({ reason: rejection.user });
+        const content = rejection?.model
+            ? `${userContent}\n\n${buildRetryReminder(rejection.model, LEDGER_CLEANUP_RESPONSE)}`
+            : userContent;
         let raw;
         try {
-            const content = attempt === 1
-                ? userContent
-                : userContent + '\n\n[REMINDER: Your previous response was not complete strict JSON. Output ONLY the proposal JSON object — no prose, no code fences.]';
             raw = await ktFetchFromApi(LEDGER_CLEANUP_PROMPT, content, { retries: 0, trigger: 'manual', signal });
         } catch (err) {
             // An aborted call is rethrown, never retried at a fresh epoch.
             if (isCancellation(err) || err?._noRetry || signal?.aborted || !scopeStillCurrent(capture.scopeToken).ok) throw err;
-            lastError = err;
+            // A cut-off response arrives here too: both transports throw on it.
+            rejection = err?._isLengthError ? REJECTED_TRUNCATED : REJECTED_REQUEST;
             console.warn(`[MWT:Knowledge] ledger cleanup request failed (attempt ${attempt}): ${err.message}`);
             if (attempt < 2) continue;
-            throw new Error(`The model request failed after 2 attempts. Last error: ${lastError?.message || 'unknown'}`);
+            throw new Error(`The model request failed after 2 attempts. Last error: ${err?.message || 'unknown'}`);
         }
         if (signal?.aborted || !scopeStillCurrent(capture.scopeToken).ok) {
             const err = new Error('The cleanup request was cancelled or its scope changed.');
@@ -394,7 +484,7 @@ export async function requestLedgerProposal({ capture, signal } = {}) {
         }
         const parsed = parseLedgerProposal(raw);
         if (!parsed.ok) {
-            lastError = new Error(parsed.reason);
+            rejection = REJECTED_JSON;
             console.warn(`[MWT:Knowledge] ledger cleanup strict parse refused the output (attempt ${attempt}): ${parsed.reason}`);
             if (attempt < 2) continue;
             throw new Error(`${parsed.reason} No preview is shown for incomplete output.`);
@@ -403,17 +493,31 @@ export async function requestLedgerProposal({ capture, signal } = {}) {
         // untranslatable response is a validation failure like any other
         // (same retry, same refusal).
         const expanded = expandKeepListProposal(review, parsed.proposal);
-        const validation = expanded.ok ? validateLedgerProposal(review, expanded.proposal) : expanded;
+        const restored = expanded.ok ? restoreUnusableRecords(review, expanded.proposal) : null;
+        const validation = restored ? validateLedgerProposal(review, restored.proposal) : expanded;
         if (!validation.ok) {
-            lastError = new Error(validation.reason);
+            rejection = invalidProposalRejection(review, validation);
             console.warn(`[MWT:Knowledge] ledger cleanup proposal failed validation (attempt ${attempt}): ${validation.reason}`);
             if (attempt < 2) continue;
             throw new Error(`The proposal failed validation and was discarded: ${validation.reason}`);
         }
-        return { review, proposal: expanded.proposal, warnings: validation.warnings };
+        const { proposal, changed, fallbacks } = restored;
+        if (fallbacks.length) {
+            console.warn(`[MWT:Knowledge] ledger cleanup kept the originals for ${fallbacks.length} changed record(s) (attempt ${attempt}): ${fallbacks.map(f => `lines ${formatLineNumbers(f.lines)}: the text ${f.reason}`).join('; ')}`);
+            if (!changed && attempt < 2) {
+                rejection = nothingUsableRejection(fallbacks);
+                continue;
+            }
+        }
+        return {
+            review: Object.freeze({ ...review, fallbacks: Object.freeze(fallbacks) }),
+            proposal,
+            warnings: validation.warnings,
+            retryReason: rejection?.user ?? null,
+        };
     }
     /* c8 ignore next -- the loop always returns or throws */
-    throw new Error(lastError?.message || 'The ledger cleanup request did not produce a proposal.');
+    throw new Error('The ledger cleanup request did not produce a proposal.');
 }
 
 // ─── Review drafts (in-memory, origin-bound, never prompt context) ──────────
