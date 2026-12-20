@@ -18,7 +18,8 @@ import { knowledgeCountersSchema } from './schema.js';
 import { state, COUNTERS_META_KEY } from './state.js';
 import { getSettings, hasValidSettings, syncGlobalSettings } from './settings.js';
 import { getRegistry, getRegistryEntry, getAllNpcNames, getStateRegistry, bumpStateTrackerTimestamp, adjustStateTrackerLastUpdatedMsg, saveRegistry, resolveRegistryKey } from './registry.js';
-import { loadEntryContent, loadStateTrackerEntry, runScan, runStateUpdate, queueTrackerWork, getRecentMessages, enrichStagingItem } from './lorebook.js';
+import { loadEntryContent, loadEntryContents, loadStateTrackerContents, runScan, runStateUpdate, queueTrackerWork, getRecentMessages, enrichStagingItem } from './lorebook.js';
+import { getLorebookName, getStateLorebookName } from './scope.js';
 
 // Startup (root index.js) runs this once per page load, after a delay.
 export { compactStoredHistories } from './lorebook.js';
@@ -627,6 +628,7 @@ export function onChatChanged() {
     state.activeItemId = null;
     state.activeSubTab = 'staging';
     state._cachedTokenCount = 0;
+    state._tokenCountStale = true;
     state.notificationEntries = {};
     // Reset the growth evidence badge counter for the new chat — unread
     // evidence from the previous chat shouldn't follow the user here.
@@ -685,6 +687,7 @@ export function onChatChangedWhilePaused() {
     state.activeItemId = null;
     state.activeSubTab = 'staging';
     state._cachedTokenCount = 0;
+    state._tokenCountStale = true;
     state.notificationEntries = {};
     // Reset the growth evidence badge counter for the new chat — unread
     // evidence from the previous chat shouldn't follow the user here.
@@ -843,32 +846,94 @@ export function getTotalTokens() {
     return state._cachedTokenCount;
 }
 
-export async function refreshTotalTokens() {
+/**
+ * Longest a cached token count is trusted without a re-read. A safety net for
+ * book changes no WORLDINFO_UPDATED announces (a lorebook file re-imported,
+ * the host cache dropped and re-fetched): two book reads a minute, against the
+ * 76 reads per 5-second tick the counter used to make.
+ */
+export const TOKEN_RECOUNT_MAX_AGE_MS = 60_000;
+
+/**
+ * Mark the cached count stale when the saved book is one it counts. Wired to
+ * SillyTavern's WORLDINFO_UPDATED in index.js, which the host emits after
+ * every saveWorldInfo — MWT's own writes included — and which
+ * cleanup_persistence.js emits after its direct writes.
+ *
+ * @param {string} [bookName] — the saved book; anything unnamed marks stale
+ */
+export function onWorldInfoUpdated(bookName) {
+    let counted;
+    try { counted = [getLorebookName(), getStateLorebookName()]; } catch { counted = null; }
+    if (!bookName || !counted || counted.includes(bookName)) state._tokenCountStale = true;
+}
+
+/**
+ * What the cached count was taken for: both book names and every registered
+ * uid. A change here (an NPC added, removed, re-pointed; the chat resolving to
+ * other books) forces a recount without waiting for the book's save.
+ * @private
+ */
+function tokenCountSignature(registry, stateReg) {
+    const uids = map => Object.entries(map).map(([name, info]) => `${name}=${info?.uid ?? ''}`).join('\u0001');
+    return [getLorebookName() ?? '', getStateLorebookName() ?? '', uids(registry), uids(stateReg)].join('\u0002');
+}
+
+/**
+ * Refresh the cached token total of every registered NPC entry and state
+ * tracker. Called every 5 seconds by the floating-button tick (core/ui.js).
+ *
+ * It re-reads the books only when the count may have changed: marked stale
+ * (start-up, chat change, a save of either book), the registries changed, the
+ * count is older than TOKEN_RECOUNT_MAX_AGE_MS, or `force`. Otherwise it
+ * returns the cached total without touching a book. A re-read loads each book
+ * ONCE (loadEntryContents / loadStateTrackerContents): the host deep-copies
+ * the whole book on every loadWorldInfo, and the old per-entry reads copied a
+ * 4.5 MB Knowledge book 67 times per tick, about 586 MB of garbage every
+ * 5 seconds.
+ *
+ * @param {{force?: boolean}} [options]
+ * @returns {Promise<number>}
+ */
+export async function refreshTotalTokens({ force = false } = {}) {
     if (state._refreshingTokens) return state._cachedTokenCount;
     state._refreshingTokens = true;
     try {
         const registry = getRegistry();
-        let total = 0;
-        for (const [name, info] of Object.entries(registry)) {
-            if (info.uid === null || info.uid === undefined) continue;
-            try {
-                // Label-verified: a stale uid must not count another NPC's
-                // entry toward this book's token total.
-                const content = await loadEntryContent(info.uid, name);
-                if (content) total += estimateTokens(content);
-            } catch { /* skip */ }
-        }
         const stateReg = getStateRegistry();
-        for (const [, info] of Object.entries(stateReg)) {
-            if (info.uid === null || info.uid === undefined) continue;
-            try {
-                const loaded = await loadStateTrackerEntry(info.uid);
-                if (loaded?.content) total += estimateTokens(loaded.content);
-            } catch { /* skip */ }
+        const signature = tokenCountSignature(registry, stateReg);
+        const fresh = !state._tokenCountStale
+            && signature === state._tokenCountSignature
+            && Date.now() - state._tokenCountAt < TOKEN_RECOUNT_MAX_AGE_MS;
+        if (fresh && !force) return state._cachedTokenCount;
+
+        // Cleared BEFORE the reads: a save or chat change that lands while
+        // they are in flight marks it again, and the result is then dropped.
+        state._tokenCountStale = false;
+        const npcs = Object.entries(registry)
+            .filter(([, info]) => info?.uid !== null && info?.uid !== undefined)
+            // Label-verified: a stale uid must not count another NPC's entry
+            // toward this book's token total.
+            .map(([name, info]) => ({ uid: info.uid, name }));
+        const trackerUids = Object.values(stateReg)
+            .map(info => info?.uid)
+            .filter(uid => uid !== null && uid !== undefined);
+        const [npcContents, trackerContents] = await Promise.all([
+            loadEntryContents(npcs),
+            loadStateTrackerContents(trackerUids),
+        ]);
+        let total = 0;
+        for (const content of [...npcContents, ...trackerContents]) {
+            if (!content) continue;
+            try { total += estimateTokens(content); } catch { /* skip */ }
         }
+        if (state._tokenCountStale) return state._cachedTokenCount;
         state._cachedTokenCount = total;
+        state._tokenCountSignature = signature;
+        state._tokenCountAt = Date.now();
         return total;
     } catch (err) {
+        state._tokenCountStale = true;
         console.error('[MWT:Knowledge] Token refresh failed:', err);
         return state._cachedTokenCount;
     } finally {

@@ -410,6 +410,26 @@ export async function loadStateTrackerEntry(uid) {
     } catch (err) { console.warn('[MWT:Knowledge] Could not load state tracker entry:', err.message); return null; }
 }
 
+/**
+ * Several state-tracker entries' content from ONE read of the State Tracker
+ * lorebook. The batch twin of loadStateTrackerEntry, for the same reason as
+ * loadEntryContents: each loadWorldInfo call deep-copies the whole book.
+ *
+ * @param {number[]} uids
+ * @returns {Promise<Array<string|null>>} one result per uid, in order; null for a missing entry
+ */
+export async function loadStateTrackerContents(uids) {
+    const none = () => uids.map(() => null);
+    if (!state.wiScript || !uids.length) return none();
+    try {
+        const wi = await state.wiScript.loadWorldInfo(getStateLorebookName());
+        return uids.map(uid => {
+            const entry = wi?.entries?.[uid];
+            return entry ? (entry.content || '') : null;
+        });
+    } catch (err) { console.warn('[MWT:Knowledge] Could not load state tracker entries:', err?.message || err); return none(); }
+}
+
 export async function writeStateTracker(uid, name, content) {
     if (!state.wiScript) return { success: false, error: 'world-info.js not loaded' };
     // Resolve ONCE — see writeToLorebook for the full rationale. This function
@@ -663,28 +683,75 @@ export async function loadEntryContent(uid, expectedName, { fresh = false } = {}
     try {
         const book = getLorebookName();
         const wi = fresh ? await loadCleanupBook(book) : await state.wiScript.loadWorldInfo(book);
-        const entry = wi?.entries?.[uid];
-        if (!entry) return null;
-        if (expectedName !== undefined && expectedName !== null) {
-            // Same NPC identity rule as writeToLorebook's KNOWLEDGE-01: an
-            // alias spelling of the canonical key ("Sophie Simpson" for
-            // "Sophie") — or a registry-proven alias ("The Vixen" for "Mara"
-            // after a rename) — still verifies, but a genuinely different NPC
-            // — the Mikhail/Marcus symptom — is refused.
-            if (!isSameNpcByName(entry.comment, expectedName,
-                Object.values(wi?.entries || {}).map(candidate => candidate?.comment))) {
-                console.warn(
-                    `[MWT:Knowledge] Refusing to load uid ${uid} for "${String(expectedName).trim()}" — ` +
-                    `that entry is labelled "${String(entry.comment || '').trim()}" in "${getLorebookName()}". ` +
-                    `The uid points at a different NPC; treating it as missing. ` +
-                    `Repair it with "📚 From Lorebooks" (or MWT.npcs.reconcile()); ` +
-                    `MWT.npcs.auditDuplicates() reviews the registry read-only.`
-                );
-                return null;
-            }
-        }
-        return entry.content ?? null;
+        return verifiedEntryContent(wi, book, uid, expectedName, () => entryLabels(wi));
     } catch { return null; }
+}
+
+/** @private Every entry label in a loaded book: the alias population isSameNpcByName weighs. */
+function entryLabels(wi) {
+    return Object.values(wi?.entries || {}).map(candidate => candidate?.comment);
+}
+
+/**
+ * @private The content of entry `uid` in an already-loaded Knowledge book, or
+ * null when it is missing or labelled as a different NPC. loadEntryContent and
+ * loadEntryContents share it, so a batch read applies the exact same identity
+ * rule as a single one.
+ *
+ * @param {object|null|undefined} wi — the loaded book
+ * @param {string|null} book — its name, for the refusal message
+ * @param {number} uid
+ * @param {string|null|undefined} expectedName — null/undefined skips the label check
+ * @param {() => Array<string|undefined>} labelsOf — the book's labels, computed on demand
+ * @returns {string|null}
+ */
+function verifiedEntryContent(wi, book, uid, expectedName, labelsOf) {
+    const entry = wi?.entries?.[uid];
+    if (!entry) return null;
+    if (expectedName !== undefined && expectedName !== null) {
+        // Same NPC identity rule as writeToLorebook's KNOWLEDGE-01: an
+        // alias spelling of the canonical key ("Sophie Simpson" for
+        // "Sophie") — or a registry-proven alias ("The Vixen" for "Mara"
+        // after a rename) — still verifies, but a genuinely different NPC
+        // — the Mikhail/Marcus symptom — is refused.
+        if (!isSameNpcByName(entry.comment, expectedName, labelsOf())) {
+            console.warn(
+                `[MWT:Knowledge] Refusing to load uid ${uid} for "${String(expectedName).trim()}" — ` +
+                `that entry is labelled "${String(entry.comment || '').trim()}" in "${book}". ` +
+                `The uid points at a different NPC; treating it as missing. ` +
+                `Repair it with "📚 From Lorebooks" (or MWT.npcs.reconcile()); ` +
+                `MWT.npcs.auditDuplicates() reviews the registry read-only.`
+            );
+            return null;
+        }
+    }
+    return entry.content ?? null;
+}
+
+/**
+ * Several NPC entries' content from ONE read of the Knowledge Tracker
+ * lorebook, each label-verified exactly as loadEntryContent verifies it.
+ *
+ * Why a batch: the host's loadWorldInfo deep-copies the whole book on every
+ * call (ST's worldInfoCache clones on get), so reading N entries one call at a
+ * time copies the book N times. The token counter read every registered NPC
+ * this way, every 5 seconds: 67 copies of a 4.5 MB book per tick.
+ *
+ * @param {Array<{uid: number, name?: string|null}>} wanted — name null/undefined skips the label check
+ * @returns {Promise<Array<string|null>>} one result per wanted item, in order
+ */
+export async function loadEntryContents(wanted) {
+    const none = () => wanted.map(() => null);
+    if (!state.wiScript || !wanted.length) return none();
+    try {
+        const book = getLorebookName();
+        const wi = await state.wiScript.loadWorldInfo(book);
+        let labels;
+        const labelsOf = () => (labels ??= entryLabels(wi));
+        return wanted.map(({ uid, name }) => {
+            try { return verifiedEntryContent(wi, book, uid, name, labelsOf); } catch { return null; }
+        });
+    } catch { return none(); }
 }
 
 /**

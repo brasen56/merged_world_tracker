@@ -133,6 +133,15 @@ export const state = {
     // ── Token tracking ──
     _cachedTokenCount: 0,
     _refreshingTokens: false,
+    /** True when the cached count may be out of date: set at start-up, on
+     *  chat change, and when the Knowledge or State Tracker book is saved
+     *  (onWorldInfoUpdated). refreshTotalTokens re-reads the books only then,
+     *  when the registries change, or once a minute as a safety net. */
+    _tokenCountStale: true,
+    /** Book names + registry uids the cached count was taken for. */
+    _tokenCountSignature: '',
+    /** Date.now() of the last completed count. */
+    _tokenCountAt: 0,
 
     // ── Status persistence ──
     _lastKtStatusMsg: '',

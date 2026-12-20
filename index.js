@@ -602,6 +602,15 @@ if (eventSource && event_types?.MESSAGE_RECEIVED) {
     });
 }
 
+// Knowledge's token counter re-reads its books only when one of them was
+// saved (or its registries / the chat changed), instead of on every 5-second
+// floating-button tick — see Knowledge.refreshTotalTokens.
+if (eventSource && event_types?.WORLDINFO_UPDATED) {
+    eventSource.on(event_types.WORLDINFO_UPDATED, (bookName) => {
+        try { Knowledge.onWorldInfoUpdated?.(bookName); } catch { /* the next safety recount catches up */ }
+    });
+}
+
 // Register generation lifecycle hooks — use every available event name for
 // compatibility across SillyTavern versions.
 function onAnyEvent(names, handler) {
